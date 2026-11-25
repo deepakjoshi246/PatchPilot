@@ -1,0 +1,14 @@
+.git
+.venv
+**/.venv
+**/node_modules
+**/.next
+**/coverage
+**/__pycache__
+**/*.pyc
+.env
+.env.*
+!.env.example
+**/test-results
+**/playwright-report
+**/data/workspaces

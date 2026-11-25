@@ -1,0 +1,38 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      APP_ENV: development
+      DATABASE_URL: sqlite:////data/patchpilot.db
+      CORS_ORIGINS: http://localhost:3000
+      WORKSPACE_ROOT: /data/workspaces
+      RUNNER_URL: http://runner:8001
+    ports:
+      - "8000:8000"
+    volumes:
+      - patchpilot-data:/data
+    depends_on:
+      - runner
+
+  runner:
+    build:
+      context: services/runner
+      dockerfile: Dockerfile
+    ports:
+      - "8001:8001"
+
+  web:
+    build:
+      context: apps/web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  patchpilot-data:
