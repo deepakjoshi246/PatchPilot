@@ -77,3 +77,83 @@
 - **Limitations:** The browser UI does not yet create workspaces or upload ZIP files.
   Rate limiting, token rotation/revocation, and public-deployment authentication remain
   unimplemented; do not expose this prototype publicly.
+
+## Phase 3B — Project detection and repair intake
+
+- **Detection:** ZIP inventory recognizes Python manifests (`pyproject.toml`, `setup.py`,
+  `requirements.txt`) and Node `package.json`, plus colocated package-manager lockfiles.
+  Candidate test commands are returned as data with manifest evidence; nothing executes
+  during detection. Only `python -m pytest` is currently allowlisted; other suggestions
+  require confirmation.
+- **Intake:** Authenticated `POST /api/workspaces/{id}/runs` requires an existing
+  immutable source snapshot and records a bounded context bundle with the `RepairRun`.
+  The context prioritizes report-mentioned paths, limits file count/per-file/total bytes,
+  excludes common credential file names, and redacts common key/token patterns. Stored
+  issue and trace fields are the redacted, bounded forms, not the raw request values.
+- **Safety limitation:** Pattern-based redaction is best-effort and cannot guarantee that
+  all secrets are detected. Users must remove sensitive data before upload. Context
+  excerpts and issue text are untrusted data; the bundle carries an explicit trust
+  boundary notice. No uploaded command or source code is executed.
+- **Schema compatibility:** SQLite startup adds Phase 3B columns to an existing Phase 2
+  database without replacing existing workspace or run rows.
+- **Validation:** `python scripts/run_checks.py backend` passes Ruff, Ruff format check,
+  strict mypy, and 28 pytest cases, including manifest/lockfile detection, command
+  confirmation flags, authenticated run intake, byte limits, redaction, and migration
+  from the pre-Phase-3B SQLite schema.
+
+## Phase 3C — Typed deterministic provider pipeline
+
+- **Interface:** Added typed Pydantic stage inputs/outputs and an asynchronous
+  `ProviderInterface` protocol for Inspector, Analyst, Planner, Reviewer, and Test
+  Strategist stages.
+- **Mock behavior:** The deterministic mock uses checked-in fixture data and labels every
+  output. It deliberately does not claim to diagnose code or propose a usable patch;
+  its Reviewer emits a blocking flag. Phase 5's demo fixture will enable demo-specific
+  fixture outputs, without changing the rule that mock results cannot authorize approval
+  or execution.
+- **Orchestration:** `POST /api/workspaces/{id}/runs/{run_id}/pipeline` executes stages in
+  order, validates each response before advancing, and persists each stage status/output.
+  Timeouts, unavailable-provider errors, and schema-invalid responses fail the run with
+  structured error codes; no invalid output is persisted or passed downstream.
+- **Compatibility:** Added `PipelineStage` storage and migrated existing SQLite runs with
+  the provider-mode column.
+- **Validation:** `python scripts/run_checks.py backend` passes Ruff, Ruff format check,
+  strict mypy, and 33 pytest cases, including full mock flow, provider timeout,
+  unavailability, invalid early/late outputs, no later-stage execution after failure,
+  and existing-schema migration.
+
+## Phase 3D — Patch validation and explicit review
+
+- **Patch contract:** Accept only the exact diff emitted by a completed Planner stage.
+  Unified-diff headers/hunks are parsed and checked against the immutable snapshot before
+  the proposal is stored. The parser shares the archive's portable path rules, rejects
+  binary/unsupported/unsafe or non-applicable changes, and never writes an invalid diff
+  into the database. Diff request limit is 500,000 characters; supported changed source
+  files are capped at 1 MiB for validation.
+- **Risk analysis:** Persist and return flags for detected secrets (reject without
+  storing the diff), dependency-manifest changes, more than 10 changed files, and new
+  executable/configuration files. Blocking flags prevent approval.
+- **Approval/rejection:** Workspace-authorized approve/reject endpoints persist a
+  `ReviewEvent` and make rejected runs terminal. Approval requires a valid patch and a
+  ready, non-blocked reviewer result; it applies the patch to a separate working copy
+  outside the immutable snapshot. No project code or command is run.
+- **Current mock gate:** The default mock Planner has an empty diff and Reviewer output
+  blocks approval, so no mock-generated patch can be approved. A non-mock Planner is not
+  configured yet; this API path is exercised with a controlled test provider only.
+- **Validation:** `python scripts/run_checks.py backend` passes Ruff, Ruff format check,
+  strict mypy, and 43 pytest cases, including traversal/binary/secret/type rejection,
+  dependency/broad-edit/script flags, context mismatch, approval/rejection, and proof
+  that only the working copy changes.
+
+## Phase 3E — Runner remains disabled pending Docker
+
+- **Hard gate:** Docker is not installed or available on `PATH` in this environment.
+  The runner reports `execution_enabled: false` and explicitly states that no host
+  fallback exists. No uploaded code or test command was executed.
+- **Image hardening:** Updated the runner image definition to run as an unprivileged
+  service user. This source change is not an image-build or isolation verification.
+- **Pending:** Docker job schema, disposable test-container lifecycle, CPU/memory/PID and
+  wall-clock enforcement, output capping/redaction, cleanup, container integration tests,
+  and Compose startup remain unchecked until Docker is available.
+- **Validation:** `python scripts/run_checks.py runner` passes Ruff, Ruff format check,
+  strict mypy, and its health test. Docker image build and Compose validation were not run.

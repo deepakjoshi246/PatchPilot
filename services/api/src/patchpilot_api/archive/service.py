@@ -63,6 +63,33 @@ def _invalid_archive(message: str) -> ArchiveValidationError:
     return ArchiveValidationError("unsafe_archive", message)
 
 
+def validate_relative_path(path: str, max_path_depth: int) -> tuple[str, ...]:
+    if not path or "\x00" in path or "\\" in path:
+        raise _invalid_archive("Path is invalid.")
+    if path.startswith("/") or _DRIVE_PREFIX.match(path):
+        raise _invalid_archive("Path must be relative.")
+    raw_parts = path.split("/")
+    if any(part in ("", ".", "..") for part in raw_parts):
+        raise _invalid_archive("Path contains an unsafe component.")
+
+    for part in raw_parts:
+        if (
+            any(ord(character) < 32 or character in '<>:"|?*' for character in part)
+            or part.endswith((".", " "))
+            or len(part.encode("utf-8")) > 255
+            or part.split(".", maxsplit=1)[0].rstrip(" .").upper() in _WINDOWS_RESERVED_NAMES
+        ):
+            raise _invalid_archive("Path contains a non-portable component.")
+
+    if len(raw_parts) > max_path_depth or len(path.encode("utf-16-le")) // 2 > _MAX_PATH_CHARS:
+        raise ArchiveValidationError(
+            "path_depth_limit_exceeded",
+            "Path exceeds the configured depth or 240 UTF-16-unit portable limit.",
+            413,
+        )
+    return tuple(raw_parts)
+
+
 def _entry_parts(info: zipfile.ZipInfo, max_path_depth: int) -> tuple[tuple[str, ...], bool]:
     name = info.filename
     mode = info.external_attr >> 16
@@ -84,29 +111,7 @@ def _entry_parts(info: zipfile.ZipInfo, max_path_depth: int) -> tuple[tuple[str,
     if path.startswith("/") or _DRIVE_PREFIX.match(path):
         raise _invalid_archive("Archive contains an absolute path.")
 
-    raw_parts = path.split("/")
-    if any(part in ("", ".", "..") for part in raw_parts):
-        raise _invalid_archive("Archive contains an unsafe path component.")
-
-    parts: list[str] = []
-    for part in raw_parts:
-        if (
-            any(ord(character) < 32 or character in '<>:"|?*' for character in part)
-            or part.endswith((".", " "))
-            or len(part.encode("utf-8")) > 255
-            or part.split(".", maxsplit=1)[0].rstrip(" .").upper() in _WINDOWS_RESERVED_NAMES
-        ):
-            raise _invalid_archive("Archive contains a non-portable path component.")
-        parts.append(part)
-
-    utf16_path_length = len(path.encode("utf-16-le")) // 2
-    if len(parts) > max_path_depth or utf16_path_length > _MAX_PATH_CHARS:
-        raise ArchiveValidationError(
-            "path_depth_limit_exceeded",
-            "Archive path exceeds the configured depth or 240 UTF-16-unit portable limit.",
-            413,
-        )
-    return tuple(parts), is_directory
+    return validate_relative_path(path, max_path_depth), is_directory
 
 
 def _validate_entries(

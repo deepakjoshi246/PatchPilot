@@ -10,18 +10,24 @@ controls.
 
 ## Current implementation status
 
-The repository has completed Phase 2 scaffolding and the Phase 3A API slice. It currently contains:
+The repository has completed Phase 2 scaffolding and the Phase 3A/3B API slices. It currently contains:
 
 - A responsive Next.js landing shell with an explicitly illustrative Proof Card preview.
 - A FastAPI health endpoint backed by SQLite readiness.
 - Workspace creation and ZIP upload with a one-time, workspace-scoped bearer token.
 - Streaming upload limits, archive safety checks, and immutable source snapshots.
+- Python/Node manifest and package-manager detection with test-command suggestions;
+  commands outside the safe allowlist are marked for confirmation and are never run.
+- Authenticated repair-run intake with a bounded, pattern-redacted context bundle.
+- A five-stage, typed, deterministic mock pipeline with persisted stage results. Mock
+  outputs explicitly produce no diagnosis or patch and cannot be approved.
 - A separate runner service whose health endpoint explicitly reports that execution is
   disabled; no uploaded code is executed yet.
 - API/runner tests and lint/type-check tooling.
 
-Diagnosis, patch approval, isolated execution, and real Proof Cards are not implemented
-yet. Do not treat the sample preview as a live test result.
+Real provider diagnosis and actionable patch generation, isolated execution, and real
+Proof Cards are not implemented yet. Do not treat the mock pipeline or sample preview as a
+live repair result.
 
 ## Architecture
 
@@ -46,8 +52,9 @@ no host-execution fallback.
 - Python 3.12 or 3.13 and `uv`
 - Docker Engine / Docker Desktop for the isolated runner and Compose walkthrough
 
-Docker was unavailable in the initial development environment, so Compose startup and
-container isolation have not yet been validated there.
+Docker is unavailable in the current development environment, so the runner image,
+Compose startup, and container isolation have not been validated. The runner remains
+disabled and explicitly refuses host-execution fallback.
 
 ## Local development
 
@@ -94,6 +101,56 @@ Configure them with the `MAX_UPLOAD_MB`, `MAX_EXPANDED_MB`, `MAX_FILES`, `MAX_PA
 `MAX_COMPRESSION_RATIO` environment variables. Uploaded files are stored under
 `WORKSPACE_ROOT` (default `data/workspaces`) and excluded from Git and Docker build
 contexts.
+
+The upload response includes detected manifests and suggested test commands. The current
+safe command allowlist contains only `python -m pytest`; all Node test commands require
+confirmation. Suggestions are metadata only and are not executed. After upload, create a
+repair intake using the same bearer token:
+
+```powershell
+$run = Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://localhost:8000/api/workspaces/$($workspace.id)/runs" `
+  -Headers @{ Authorization = "Bearer $($workspace.access_token)" } `
+  -ContentType application/json `
+  -Body (@{
+    issue_text = "The parser crashes on an empty input"
+    stack_trace = "Optional stack trace"
+    test_name = "test_empty_input"
+    reproduction_steps = "Call parse with an empty string"
+  } | ConvertTo-Json)
+```
+
+The intake endpoint requires an uploaded snapshot. Context snippets exclude common secret
+file names, redact several common token/key formats, and are bounded by
+`CONTEXT_MAX_FILES`, `CONTEXT_MAX_FILE_BYTES`, and `CONTEXT_MAX_TOTAL_BYTES` (defaults:
+20 files, 8 KiB per file, 40,000 bytes total). Redaction is pattern-based and is not a
+guarantee; remove sensitive data before upload.
+
+Run the current deterministic pipeline with the same workspace token:
+
+```powershell
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://localhost:8000/api/workspaces/$($workspace.id)/runs/$($run.id)/pipeline" `
+  -Headers @{ Authorization = "Bearer $($workspace.access_token)" }
+```
+
+The five stage outputs are persisted and labelled `deterministic_mock`. They are
+intentionally non-actionable (no diagnosis or patch); the reviewer adds a blocking risk
+flag, and mock mode cannot authorize approval or execution.
+
+The review API accepts only the exact unified diff produced by the completed Planner
+stage. It rejects unsafe paths, unsupported file types, binary or malformed diffs,
+secret-pattern matches, and patches that do not apply cleanly to the uploaded snapshot.
+Risk flags identify dependency changes, broad edits (more than 10 files by default), and
+new executable/config files. Patch diffs are limited to 500,000 characters, and changed
+source files are limited to 1 MiB for validation. A valid proposal can be explicitly
+approved or rejected using `/api/workspaces/{id}/runs/{run_id}/approve` or `/reject`.
+Approval records an event and applies the patch to a separate working copy; it does not
+execute project code. The source snapshot remains unchanged. The default mock Planner
+returns an empty diff, so this review flow requires a non-mock Planner implementation;
+none is configured in this prototype.
 
 The Compose setup is intended to start the web, API, and runner services:
 

@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, CheckConstraint, Column
+from sqlalchemy import JSON, CheckConstraint, Column, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 
@@ -15,12 +15,24 @@ class Workspace(SQLModel, table=True):
     source_type: str = "zip"
     created_at: datetime = Field(default_factory=utc_now)
     status: str = "created"
+    project_metadata: dict[str, object] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
 
 
 class RepairRun(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     workspace_id: UUID = Field(foreign_key="workspace.id", index=True)
     issue_text: str
+    stack_trace: str | None = None
+    test_name: str | None = None
+    reproduction_steps: str | None = None
+    context_bundle: dict[str, object] | None = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True),
+    )
+    provider_mode: str = "mock"
     created_at: datetime = Field(default_factory=utc_now)
     status: str = "created"
 
@@ -44,3 +56,50 @@ class SourceSnapshot(SQLModel, table=True):
     expanded_bytes: int
     created_at: datetime = Field(default_factory=utc_now)
     is_immutable: bool = Field(default=True)
+
+
+class PipelineStage(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("run_id", "stage", name="uq_pipelinestage_run_stage"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    run_id: UUID = Field(foreign_key="repairrun.id", index=True)
+    stage: str
+    status: str = "pending"
+    output: dict[str, object] | None = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True),
+    )
+    error_code: str | None = None
+    started_at: datetime = Field(default_factory=utc_now)
+    completed_at: datetime | None = None
+
+
+class PatchProposal(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("run_id", name="uq_patchproposal_run"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    run_id: UUID = Field(foreign_key="repairrun.id", index=True)
+    unified_diff: str | None = None
+    changed_files: list[dict[str, object]] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    additions: int = 0
+    deletions: int = 0
+    patch_hash: str
+    approval_status: str = "pending"
+    approved_at: datetime | None = None
+    risk_flags: list[dict[str, object]] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
+    validation_status: str = "pending"
+    validation_error: str | None = None
+
+
+class ReviewEvent(SQLModel, table=True):
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    run_id: UUID = Field(foreign_key="repairrun.id", index=True)
+    patch_id: UUID = Field(foreign_key="patchproposal.id", index=True)
+    action: str
+    created_at: datetime = Field(default_factory=utc_now)

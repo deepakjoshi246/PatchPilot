@@ -10,12 +10,17 @@ from sqlmodel import Session, select
 
 from patchpilot_api.config import Settings
 from patchpilot_api.db import create_database_engine, create_database_tables
+from patchpilot_api.providers.interface import ProviderInterface
+from patchpilot_api.providers.mock import DeterministicMockProvider
 from patchpilot_api.workspaces import router as workspaces_router
 
 logger = logging.getLogger("patchpilot.api")
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    provider: ProviderInterface | None = None,
+) -> FastAPI:
     app_settings = settings or Settings()
     engine = create_database_engine(app_settings)
 
@@ -27,6 +32,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="PatchPilot API", version="0.1.0", lifespan=lifespan)
     app.state.database_engine = engine
     app.state.settings = app_settings
+    app.state.provider = provider if provider is not None else DeterministicMockProvider()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=app_settings.allowed_origins,

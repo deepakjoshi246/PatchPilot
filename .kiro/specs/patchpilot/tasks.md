@@ -98,15 +98,15 @@
 
 ## Phase 3B — Detection and bug intake
 
-- [ ] Detect `pyproject.toml`, `setup.py`, `requirements.txt` → Python stack.
-- [ ] Detect `package.json` → Node stack.
-- [ ] Return candidate test commands with the specific manifest file as evidence.
-- [ ] Mark commands outside the safe allowlist as `requires_confirmation: true`.
-- [ ] `POST /workspaces/{id}/runs` — create `RepairRun` from bug description, optional
+- [x] Detect `pyproject.toml`, `setup.py`, `requirements.txt` → Python stack.
+- [x] Detect `package.json` → Node stack.
+- [x] Return candidate test commands with the specific manifest file as evidence.
+- [x] Mark commands outside the safe allowlist as `requires_confirmation: true`.
+- [x] `POST /workspaces/{id}/runs` — create `RepairRun` from bug description, optional
       trace, test name, reproduction.
-- [ ] Context builder: select bounded relevant snippets, apply secret-pattern redaction,
+- [x] Context builder: select bounded relevant snippets, apply secret-pattern redaction,
       return bounded context bundle.
-- [ ] Unit tests: detection for each supported manifest, allowlist enforcement, context
+- [x] Unit tests: detection for each supported manifest, allowlist enforcement, context
       bounding, secret redaction.
 
 ---
@@ -115,45 +115,52 @@
 
 Each stage is a separate, independently testable unit:
 
-- [ ] **Provider interface** — define `ProviderInterface` Protocol with typed input/output
+- [x] **Provider interface** — define `ProviderInterface` Protocol with typed input/output
       Pydantic models for all five stages.
-- [ ] **Deterministic mock provider** — implement all five stages returning fixture-based
+- [x] **Deterministic mock provider** — implement all five stages returning fixture-based
       outputs; clearly label all outputs as mock.
-- [ ] **Inspector stage** — classify bug category, affected files, severity; validate
+- [x] **Inspector stage** — classify bug category, affected files, severity; validate
       output schema; on failure transition run to `failed`.
-- [ ] **Analyst stage** — root-cause hypothesis, assumptions, unknowns, confidence label
+- [x] **Analyst stage** — root-cause hypothesis, assumptions, unknowns, confidence label
       `low | medium | high`;
       validate; on failure → `failed`.
-- [ ] **Planner stage** — produce minimal unified diff and test plan; validate; on failure
+- [x] **Planner stage** — produce minimal unified diff and test plan; validate; on failure
       → `failed`.
-- [ ] **Reviewer stage** — produce risk flags (secrets, broad edits, dependency changes,
+- [x] **Reviewer stage** — produce risk flags (secrets, broad edits, dependency changes,
       executable additions); validate; on failure → `failed`.
-- [ ] **Test Strategist stage** — produce baseline, targeted, regression commands; validate
+- [x] **Test Strategist stage** — produce baseline, targeted, regression commands; validate
       against safe allowlist; on failure → `failed`.
-- [ ] **Orchestrator** — run stages in sequence; persist `PipelineStage` record for each;
+- [x] **Orchestrator** — run stages in sequence; persist `PipelineStage` record for each;
       malformed or timed-out provider output cannot advance to the next stage.
-- [ ] Unit tests: each stage happy path, schema-invalid response → `failed`, timeout →
+- [x] Unit tests: each stage happy path, schema-invalid response → `failed`, timeout →
       `failed`, partial output does not influence subsequent stage.
+- [ ] Replace the deliberately non-actionable mock outputs with demo-fixture-specific
+      outputs when the Phase 5 fixture is added; mock mode must remain visibly labelled
+      and blocking for patch approval.
 
 ---
 
 ## Phase 3D — Patch review
 
-- [ ] Parse unified diff; extract changed file list with addition/deletion counts.
-- [ ] Reject: traversal paths in diff headers, binary patches, file types not on
+- [x] Parse unified diff; extract changed file list with addition/deletion counts.
+- [x] Reject: traversal paths in diff headers, binary patches, file types not on
       allowlist, structurally invalid diff.
-- [ ] Risk analysis: flag secret patterns, dependency manifest changes, files-changed
+- [x] Risk analysis: flag secret patterns, dependency manifest changes, files-changed
       count exceeding threshold, executable or config script additions.
-- [ ] `POST /runs/{id}/approve` — record explicit approval event with timestamp.
-- [ ] `POST /runs/{id}/reject` — record rejection; run transitions to `rejected` (terminal).
-- [ ] Applying a patch or starting execution without approval record returns 409.
-- [ ] Apply approved patch to working copy only; source snapshot unchanged.
-- [ ] Unit tests: traversal rejection, binary rejection, risk flag detection, no-approval
+- [x] `POST /runs/{id}/approve` — record explicit approval event with timestamp.
+- [x] `POST /runs/{id}/reject` — record rejection; run transitions to `rejected` (terminal).
+- [x] Applying a patch or starting execution without approval record returns 409.
+- [x] Apply approved patch to working copy only; source snapshot unchanged.
+- [x] Unit tests: traversal rejection, binary rejection, risk flag detection, no-approval
       guard, working-copy isolation.
 
 ---
 
 ## Phase 3E — Runner
+
+> Docker is not installed or available on `PATH` in the current environment. The runner
+> stays disabled with no host fallback; image build, container isolation, and execution
+> tests remain pending until Docker is available for verification.
 
 - [ ] Build non-root runner Docker image with minimal OS surface.
 - [ ] Runner job schema: `RunnerJob` with command, paths, timeout, memory, CPU quota,

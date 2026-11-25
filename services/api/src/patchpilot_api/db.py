@@ -1,4 +1,4 @@
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 from sqlmodel import SQLModel, create_engine
 
@@ -17,6 +17,29 @@ def create_database_tables(engine: Engine) -> None:
     SQLModel.metadata.create_all(engine)
     if engine.dialect.name == "sqlite":
         with engine.begin() as connection:
+            workspace_columns = {
+                column["name"] for column in inspect(connection).get_columns("workspace")
+            }
+            if "project_metadata" not in workspace_columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE workspace ADD COLUMN project_metadata JSON NOT NULL DEFAULT '{}'"
+                )
+
+            repair_run_columns = {
+                column["name"] for column in inspect(connection).get_columns("repairrun")
+            }
+            for name, column_type in (
+                ("stack_trace", "TEXT"),
+                ("test_name", "TEXT"),
+                ("reproduction_steps", "TEXT"),
+                ("context_bundle", "JSON"),
+                ("provider_mode", "TEXT NOT NULL DEFAULT 'mock'"),
+            ):
+                if name not in repair_run_columns:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE repairrun ADD COLUMN {name} {column_type}"
+                    )
+
             connection.execute(
                 text(
                     """
