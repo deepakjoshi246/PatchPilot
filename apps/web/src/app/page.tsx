@@ -1,6 +1,7 @@
 import Link from "next/link";
 
 import ApiStatus from "@/app/components/api-status";
+import RepairWorkbench from "@/app/components/repair-workbench";
 
 const stages = ["Inspect", "Diagnose", "Plan", "Review", "Test", "Verify"];
 
@@ -188,9 +189,7 @@ export default function Home() {
             <span>Finish with the proof.</span>
           </h2>
         </div>
-        <button className="button button-disabled" disabled type="button">
-          Workspace setup is coming next <span aria-hidden="true">↗</span>
-        </button>
+        <RepairWorkbench />
       </section>
 
       <footer className="footer">

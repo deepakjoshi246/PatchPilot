@@ -31,9 +31,14 @@ def create_database_tables(engine: Engine) -> None:
             for name, column_type in (
                 ("stack_trace", "TEXT"),
                 ("test_name", "TEXT"),
+                ("test_command", "TEXT"),
+                ("test_command_evidence", "TEXT"),
+                ("test_command_confirmed", "BOOLEAN NOT NULL DEFAULT 0"),
                 ("reproduction_steps", "TEXT"),
                 ("context_bundle", "JSON"),
                 ("provider_mode", "TEXT NOT NULL DEFAULT 'mock'"),
+                ("retry_of_run_id", "CHAR(32)"),
+                ("attempt_number", "INTEGER NOT NULL DEFAULT 1"),
             ):
                 if name not in repair_run_columns:
                     connection.exec_driver_sql(

@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     provider_mode: Literal["mock"] = "mock"
     patch_max_files: int = Field(default=10, gt=0)
     patch_max_source_file_bytes: int = Field(default=1_048_576, gt=0)
+    runner_max_output_bytes: int = Field(default=100_000, gt=0)
     run_timeout_seconds: int = 120
     runner_url: str = "http://localhost:8001"
     runner_image: str = "patchpilot-runner:latest"

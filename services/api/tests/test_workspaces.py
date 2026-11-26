@@ -16,9 +16,11 @@ from patchpilot_api.main import create_app
 from patchpilot_api.models import (
     PatchProposal,
     PipelineStage,
+    ProofReport,
     RepairRun,
     ReviewEvent,
     SourceSnapshot,
+    TestExecution,
     WorkspaceCredential,
 )
 from patchpilot_api.patches.service import PatchValidationError, validate_patch
@@ -251,6 +253,89 @@ def test_run_context_respects_total_byte_budget(tmp_path) -> None:
     assert response.json()["context_truncated"] is True
 
 
+def test_non_allowlisted_test_command_requires_manifest_match_and_confirmation(
+    tmp_path,
+) -> None:
+    client = make_client(tmp_path)
+    archive = make_zip(
+        [
+            ("package.json", b'{"scripts":{"test":"node test.js"}}\n'),
+            ("package-lock.json", b"{}\n"),
+        ]
+    )
+
+    with client:
+        workspace = create_workspace(client)
+        upload = upload_archive(client, workspace, archive, workspace["access_token"])
+        endpoint = f"/api/workspaces/{workspace['id']}/runs"
+        headers = {"Authorization": f"Bearer {workspace['access_token']}"}
+        unconfirmed = client.post(
+            endpoint,
+            headers=headers,
+            json={
+                "issue_text": "The test fails.",
+                "test_command": "npm test",
+                "test_command_evidence": "package.json",
+            },
+        )
+        unsupported_command = client.post(
+            endpoint,
+            headers=headers,
+            json={
+                "issue_text": "The test fails.",
+                "test_command": "node -e 'process.exit(1)'",
+                "test_command_evidence": "package.json",
+                "test_command_confirmed": True,
+            },
+        )
+        confirmed = client.post(
+            endpoint,
+            headers=headers,
+            json={
+                "issue_text": "The test fails.",
+                "test_command": "npm test",
+                "test_command_evidence": "package.json",
+                "test_command_confirmed": True,
+            },
+        )
+        with Session(client.app.state.database_engine) as session:
+            saved_run = session.get(RepairRun, UUID(confirmed.json()["id"]))
+            assert saved_run is not None
+            saved_command = (
+                saved_run.test_command,
+                saved_run.test_command_evidence,
+                saved_run.test_command_confirmed,
+            )
+            saved_run.status = "failed"
+            session.add(saved_run)
+            session.commit()
+        retry = client.post(
+            f"{endpoint}/{confirmed.json()['id']}/retry",
+            headers=headers,
+        )
+        with Session(client.app.state.database_engine) as session:
+            retried_run = session.get(RepairRun, UUID(retry.json()["id"]))
+            retried_command = (
+                (
+                    retried_run.test_command,
+                    retried_run.test_command_evidence,
+                    retried_run.test_command_confirmed,
+                )
+                if retried_run is not None
+                else None
+            )
+
+    assert upload.status_code == 201
+    assert unconfirmed.status_code == 409
+    assert unconfirmed.json()["detail"]["code"] == "test_command_confirmation_required"
+    assert unsupported_command.status_code == 422
+    assert unsupported_command.json()["detail"]["code"] == "test_command_not_suggested"
+    assert confirmed.status_code == 201
+    assert saved_command == ("npm test", "package.json", True)
+    assert retry.status_code == 201
+    assert retried_command == ("npm test", "package.json", True)
+
+
 def test_mock_pipeline_persists_all_labeled_stages_and_cannot_be_restarted(tmp_path) -> None:
     client = make_client(tmp_path)
     archive = make_zip([("pyproject.toml", b"[project]\n"), ("main.py", b"pass\n")])
@@ -446,6 +531,24 @@ def test_approved_patch_changes_only_the_working_copy(tmp_path) -> None:
             f"/api/workspaces/{workspace['id']}/runs/{run['id']}/approve",
             headers={"Authorization": f"Bearer {workspace['access_token']}"},
         )
+        patch_artifact = client.get(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/artifacts/patch.diff",
+            headers={"Authorization": f"Bearer {workspace['access_token']}"},
+        )
+        with Session(client.app.state.database_engine) as session:
+            approved_run = session.get(RepairRun, UUID(run["id"]))
+            assert approved_run is not None
+            approved_run.status = "needs_review"
+            session.add(approved_run)
+            session.commit()
+        proof_card = client.get(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/proof-card",
+            headers={"Authorization": f"Bearer {workspace['access_token']}"},
+        )
+        repaired_archive = client.get(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/artifacts/repaired.zip",
+            headers={"Authorization": f"Bearer {workspace['access_token']}"},
+        )
         with Session(client.app.state.database_engine) as session:
             stored_run = session.get(RepairRun, UUID(run["id"]))
             stored_patch = session.get(PatchProposal, UUID(proposal["id"]))
@@ -469,7 +572,14 @@ def test_approved_patch_changes_only_the_working_copy(tmp_path) -> None:
         {"path": "main.py", "action": "modified", "additions": 1, "deletions": 1}
     ]
     assert approval.status_code == 200
-    assert stored_run is not None and stored_run.status == "approved"
+    assert patch_artifact.status_code == 200
+    assert patch_artifact.text == _REVIEWABLE_DIFF
+    assert proof_card.status_code == 200
+    assert proof_card.json()["verdict"] == "NEEDS_REVIEW"
+    assert repaired_archive.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(repaired_archive.content)) as repaired:
+        assert repaired.read("main.py") == b"value = 2\nprint(value)\n"
+    assert stored_run is not None and stored_run.status == "needs_review"
     assert stored_patch is not None and stored_patch.approval_status == "approved"
     assert review_event.action == "approved"
     assert (snapshot_root / "main.py").read_bytes() == b"value = 1\nprint(value)\n"
@@ -518,6 +628,100 @@ def test_rejected_patch_is_terminal_and_not_applied(tmp_path) -> None:
     assert not (
         tmp_path / "stored-workspaces" / workspace["id"] / "working-copies" / run["id"]
     ).exists()
+
+
+def test_proof_card_requires_workspace_access_and_is_persisted_once(tmp_path) -> None:
+    client = make_client(tmp_path)
+    archive = make_zip([("main.py", b"print('example')\n")])
+
+    with client:
+        workspace = create_workspace(client)
+        upload = upload_archive(client, workspace, archive, workspace["access_token"])
+        assert upload.status_code == 201
+        run = create_run(client, workspace)
+        with Session(client.app.state.database_engine) as session:
+            stored_run = session.get(RepairRun, UUID(run["id"]))
+            assert stored_run is not None
+            stored_run.status = "failed"
+            session.add(stored_run)
+            session.add(
+                TestExecution(
+                    run_id=stored_run.id,
+                    phase="baseline",
+                    command="python -m pytest",
+                    exit_code=1,
+                    duration_ms=10,
+                    output="Bearer abcdefghijklmnopqrstuvwxyz",
+                )
+            )
+            session.commit()
+        endpoint = f"/api/workspaces/{workspace['id']}/runs/{run['id']}/proof-card"
+
+        unauthorized = client.get(endpoint)
+        headers = {"Authorization": f"Bearer {workspace['access_token']}"}
+        first = client.get(endpoint, headers=headers)
+        second = client.get(endpoint, headers=headers)
+        report_download = client.get(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/artifacts/report.json",
+            headers=headers,
+        )
+        manifest_download = client.get(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/artifacts/manifest.json",
+            headers=headers,
+        )
+        missing_log = client.get(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/artifacts/logs-targeted.txt",
+            headers=headers,
+        )
+        redacted_log = client.get(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/artifacts/logs-baseline.txt",
+            headers=headers,
+        )
+        history_before_retry = client.get(
+            f"/api/workspaces/{workspace['id']}/runs",
+            headers=headers,
+        )
+        retry = client.post(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/retry",
+            headers=headers,
+        )
+        history_after_retry = client.get(
+            f"/api/workspaces/{workspace['id']}/runs",
+            headers=headers,
+        )
+
+        with Session(client.app.state.database_engine) as session:
+            reports = session.exec(select(ProofReport)).all()
+            old_run = session.get(RepairRun, UUID(run["id"]))
+        workspace_details = client.get(
+            f"/api/workspaces/{workspace['id']}",
+            headers=headers,
+        )
+
+    assert unauthorized.status_code == 401
+    assert first.status_code == 200
+    assert workspace_details.status_code == 200
+    assert workspace_details.json()["name"] == workspace["name"]
+    assert workspace_details.json()["archive_sha256"] == upload.json()["archive_sha256"]
+    assert first.json()["verdict"] == "NEEDS_REVIEW"
+    assert "patch_not_approved" in first.json()["reasons"]
+    assert first.json() == second.json()
+    assert len(reports) == 1
+    assert report_download.status_code == 200
+    assert report_download.json() == first.json()
+    assert manifest_download.status_code == 200
+    assert manifest_download.json() == first.json()["evidence_manifest"]
+    assert missing_log.status_code == 404
+    assert redacted_log.status_code == 200
+    assert "[REDACTED]" in redacted_log.text
+    assert "abcdefghijklmnopqrstuvwxyz" not in redacted_log.text
+    assert history_before_retry.json()[0]["proof_card_available"] is True
+    assert history_before_retry.json()[0]["verdict"] == "NEEDS_REVIEW"
+    assert retry.status_code == 201
+    assert retry.json()["attempt_number"] == 2
+    assert retry.json()["retry_of_run_id"] == run["id"]
+    assert len(history_after_retry.json()) == 2
+    assert old_run is not None and old_run.status == "failed"
 
 
 def test_unsafe_patch_fails_run_without_persisting_patch_content(tmp_path) -> None:

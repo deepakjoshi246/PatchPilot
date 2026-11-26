@@ -10,7 +10,10 @@ controls.
 
 ## Current implementation status
 
-The repository has completed Phase 2 scaffolding and the Phase 3A/3B API slices. It currently contains:
+The repository includes Phase 2, Phase 3A-3D, and the Phase 3F verdict, Proof Card, and
+artifact-download slices. The workspace API and browser workbench support upload, mock
+pipeline runs, review actions, history, retries, Proof Cards, and allowlisted artifact
+downloads. Phase 3E isolated execution remains blocked. It currently contains:
 
 - A responsive Next.js landing shell with an explicitly illustrative Proof Card preview.
 - A FastAPI health endpoint backed by SQLite readiness.
@@ -21,13 +24,22 @@ The repository has completed Phase 2 scaffolding and the Phase 3A/3B API slices.
 - Authenticated repair-run intake with a bounded, pattern-redacted context bundle.
 - A five-stage, typed, deterministic mock pipeline with persisted stage results. Mock
   outputs explicitly produce no diagnosis or patch and cannot be approved.
+- Unified-diff validation, risk classification, explicit review events, and patching only
+  in an isolated working copy.
+- Deterministic verdict policy, canonical evidence hashes, and workspace-authorized,
+  persisted Proof Cards for terminal runs.
+- Workspace restoration, run history and retry endpoints, plus allowlisted patch, report,
+  manifest, redacted log, and repaired-archive artifact responses.
+- A browser workbench for upload, test-command confirmation, explicitly non-actionable
+  mock runs, patch review, run history, retry, and Proof Card downloads.
 - A separate runner service whose health endpoint explicitly reports that execution is
   disabled; no uploaded code is executed yet.
 - API/runner tests and lint/type-check tooling.
 
-Real provider diagnosis and actionable patch generation, isolated execution, and real
-Proof Cards are not implemented yet. Do not treat the mock pipeline or sample preview as a
-live repair result.
+Real provider diagnosis, actionable patch generation, and isolated execution are not
+implemented yet. The API can generate a persisted Proof Card, but without an integrated
+isolated runner its verdict remains `NEEDS_REVIEW`. Do not treat the mock pipeline or
+sample preview as a live repair result.
 
 ## Architecture
 
@@ -139,6 +151,19 @@ Invoke-RestMethod `
 The five stage outputs are persisted and labelled `deterministic_mock`. They are
 intentionally non-actionable (no diagnosis or patch); the reviewer adds a blocking risk
 flag, and mock mode cannot authorize approval or execution.
+
+Retrieve the workspace-authorized Proof Card for a run:
+
+```powershell
+Invoke-RestMethod `
+  -Method Get `
+  -Uri "http://localhost:8000/api/workspaces/$($workspace.id)/runs/$($run.id)/proof-card" `
+  -Headers @{ Authorization = "Bearer $($workspace.access_token)" }
+```
+
+The report includes explicit missing checks, redacted bounded test output, canonical
+evidence hashes, policy/schema versions, and a persisted verdict. Until the isolated runner
+is integrated and has recorded all required phases, the endpoint cannot return `VERIFIED`.
 
 The review API accepts only the exact unified diff produced by the completed Planner
 stage. It rejects unsafe paths, unsupported file types, binary or malformed diffs,

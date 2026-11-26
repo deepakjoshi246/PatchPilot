@@ -4,14 +4,16 @@ import logging
 import secrets
 import shutil
 import tempfile
+import zipfile
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, select
 
@@ -22,9 +24,11 @@ from patchpilot_api.detection.service import ProjectInventory, detect_project
 from patchpilot_api.models import (
     PatchProposal,
     PipelineStage,
+    ProofReport,
     RepairRun,
     ReviewEvent,
     SourceSnapshot,
+    TestExecution,
     Workspace,
     WorkspaceCredential,
     utc_now,
@@ -43,10 +47,12 @@ from patchpilot_api.pipeline.service import (
 )
 from patchpilot_api.providers.interface import ProviderInterface
 from patchpilot_api.providers.schemas import ReviewerOutput
+from patchpilot_api.verdict.evidence import ProofCard, build_proof_card, canonical_json_bytes
 
 logger = logging.getLogger("patchpilot.api.workspaces")
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 bearer_scheme = HTTPBearer(auto_error=False)
+REPORTABLE_RUN_STATUSES = {"failed", "needs_review", "rejected", "verified"}
 
 
 class WorkspaceCreateRequest(BaseModel):
@@ -84,10 +90,25 @@ class WorkspaceUploadResponse(BaseModel):
     project_inventory: ProjectInventory
 
 
+class WorkspaceDetailsResponse(BaseModel):
+    id: UUID
+    name: str
+    status: str
+    snapshot_id: UUID
+    archive_sha256: str
+    file_count: int
+    expanded_bytes: int
+    files: list[FileInventoryEntry]
+    project_inventory: ProjectInventory
+
+
 class RepairRunCreateRequest(BaseModel):
     issue_text: str = Field(min_length=1, max_length=20_000)
     stack_trace: str | None = Field(default=None, max_length=20_000)
     test_name: str | None = Field(default=None, max_length=500)
+    test_command: str | None = Field(default=None, max_length=500)
+    test_command_evidence: str | None = Field(default=None, max_length=500)
+    test_command_confirmed: bool = False
     reproduction_steps: str | None = Field(default=None, max_length=10_000)
 
     @field_validator("issue_text")
@@ -98,12 +119,48 @@ class RepairRunCreateRequest(BaseModel):
             raise ValueError("Issue description must not be blank.")
         return normalized
 
+    @model_validator(mode="after")
+    def validate_test_command_fields(self) -> "RepairRunCreateRequest":
+        if self.test_command is None and (
+            self.test_command_evidence is not None or self.test_command_confirmed
+        ):
+            raise ValueError("Test command evidence or confirmation requires a command.")
+        if self.test_command is not None and self.test_command_evidence is None:
+            raise ValueError("A suggested test command requires its manifest evidence.")
+        return self
+
 
 class RepairRunCreatedResponse(BaseModel):
     id: UUID
     workspace_id: UUID
     status: str
     created_at: datetime
+    context_file_count: int
+    context_truncated: bool
+    context_total_bytes: int
+    attempt_number: int
+
+
+class RepairRunHistoryResponse(BaseModel):
+    id: UUID
+    status: str
+    created_at: datetime
+    attempt_number: int
+    retry_of_run_id: UUID | None
+    issue_text: str
+    proof_card_available: bool
+    verdict: str | None
+
+
+class RepairRetryResponse(BaseModel):
+    id: UUID
+    workspace_id: UUID
+    status: str
+    created_at: datetime
+    attempt_number: int
+    retry_of_run_id: UUID
+    issue_text: str
+    proof_card_available: bool
     context_file_count: int
     context_truncated: bool
     context_total_bytes: int
@@ -410,6 +467,39 @@ async def upload_workspace(
     )
 
 
+@router.get(
+    "/{workspace_id}",
+    response_model=WorkspaceDetailsResponse,
+)
+def get_workspace_details(
+    workspace_id: UUID,
+    workspace: Workspace = Depends(require_workspace_access),
+    session: Session = Depends(get_session),
+) -> WorkspaceDetailsResponse:
+    snapshot = session.exec(
+        select(SourceSnapshot).where(SourceSnapshot.workspace_id == workspace.id)
+    ).first()
+    if snapshot is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "source_snapshot_required"},
+        )
+    return WorkspaceDetailsResponse(
+        id=workspace.id,
+        name=workspace.name,
+        status=workspace.status,
+        snapshot_id=snapshot.id,
+        archive_sha256=snapshot.archive_hash,
+        file_count=snapshot.file_count,
+        expanded_bytes=snapshot.expanded_bytes,
+        files=[
+            FileInventoryEntry(path=path, size=size)
+            for path, size in sorted(snapshot.file_manifest.items())
+        ],
+        project_inventory=ProjectInventory.model_validate(workspace.project_metadata),
+    )
+
+
 @router.post(
     "/{workspace_id}/runs",
     response_model=RepairRunCreatedResponse,
@@ -432,6 +522,27 @@ def create_repair_run(
         )
 
     snapshot_root = settings.workspace_root.resolve() / str(workspace.id) / str(snapshot.id)
+    if payload.test_command is not None:
+        inventory = ProjectInventory.model_validate(workspace.project_metadata)
+        command_suggestion = next(
+            (
+                suggestion
+                for suggestion in inventory.candidate_test_commands
+                if suggestion.command == payload.test_command
+                and suggestion.evidence == payload.test_command_evidence
+            ),
+            None,
+        )
+        if command_suggestion is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={"code": "test_command_not_suggested"},
+            )
+        if command_suggestion.requires_confirmation and not payload.test_command_confirmed:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "test_command_confirmation_required"},
+            )
     try:
         context = build_context_bundle(
             snapshot_root=snapshot_root,
@@ -454,6 +565,9 @@ def create_repair_run(
         issue_text=context.issue_text,
         stack_trace=context.stack_trace or None,
         test_name=context.test_name or None,
+        test_command=payload.test_command,
+        test_command_evidence=payload.test_command_evidence,
+        test_command_confirmed=payload.test_command_confirmed,
         reproduction_steps=context.reproduction_steps or None,
         context_bundle=context.model_dump(mode="json"),
         provider_mode=settings.provider_mode,
@@ -475,6 +589,134 @@ def create_repair_run(
         workspace_id=run.workspace_id,
         status=run.status,
         created_at=run.created_at,
+        context_file_count=len(context.files),
+        context_truncated=context.truncated,
+        context_total_bytes=context.total_bytes,
+        attempt_number=run.attempt_number,
+    )
+
+
+@router.get(
+    "/{workspace_id}/runs",
+    response_model=list[RepairRunHistoryResponse],
+)
+def list_repair_runs(
+    workspace_id: UUID,
+    workspace: Workspace = Depends(require_workspace_access),
+    session: Session = Depends(get_session),
+) -> list[RepairRunHistoryResponse]:
+    runs = sorted(
+        session.exec(select(RepairRun).where(RepairRun.workspace_id == workspace.id)).all(),
+        key=lambda run: run.created_at,
+        reverse=True,
+    )
+    reports = session.exec(
+        select(ProofReport).where(ProofReport.workspace_id == workspace.id)
+    ).all()
+    report_verdicts: dict[UUID, str] = {}
+    for report in reports:
+        verdict = report.payload.get("verdict")
+        if isinstance(verdict, str):
+            report_verdicts[report.run_id] = verdict
+    return [
+        RepairRunHistoryResponse(
+            id=run.id,
+            status=run.status,
+            created_at=run.created_at,
+            attempt_number=run.attempt_number,
+            retry_of_run_id=run.retry_of_run_id,
+            issue_text=run.issue_text,
+            proof_card_available=run.id in report_verdicts,
+            verdict=report_verdicts.get(run.id),
+        )
+        for run in runs
+    ]
+
+
+@router.post(
+    "/{workspace_id}/runs/{run_id}/retry",
+    response_model=RepairRetryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def retry_repair_run(
+    workspace_id: UUID,
+    run_id: UUID,
+    workspace: Workspace = Depends(require_workspace_access),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> RepairRetryResponse:
+    previous_run = session.get(RepairRun, run_id)
+    if previous_run is None or previous_run.workspace_id != workspace.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "repair_run_not_found"},
+        )
+    if previous_run.status not in {"verified", "failed", "needs_review", "rejected"}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "repair_run_not_terminal", "status": previous_run.status},
+        )
+    snapshot = session.exec(
+        select(SourceSnapshot).where(SourceSnapshot.workspace_id == workspace.id)
+    ).first()
+    if snapshot is None or workspace.status != "uploaded":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "source_snapshot_required"},
+        )
+
+    snapshot_root = settings.workspace_root.resolve() / str(workspace.id) / str(snapshot.id)
+    try:
+        context = build_context_bundle(
+            snapshot_root=snapshot_root,
+            file_manifest=snapshot.file_manifest,
+            issue_text=previous_run.issue_text,
+            stack_trace=previous_run.stack_trace,
+            test_name=previous_run.test_name,
+            reproduction_steps=previous_run.reproduction_steps,
+            settings=settings,
+        )
+    except ContextBuildError as error:
+        logger.error("Failed to build context for repair retry")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "snapshot_context_failed"},
+        ) from error
+
+    retry = RepairRun(
+        workspace_id=workspace.id,
+        retry_of_run_id=previous_run.id,
+        attempt_number=previous_run.attempt_number + 1,
+        issue_text=context.issue_text,
+        stack_trace=context.stack_trace or None,
+        test_name=context.test_name or None,
+        test_command=previous_run.test_command,
+        test_command_evidence=previous_run.test_command_evidence,
+        test_command_confirmed=previous_run.test_command_confirmed,
+        reproduction_steps=context.reproduction_steps or None,
+        context_bundle=context.model_dump(mode="json"),
+        provider_mode=settings.provider_mode,
+    )
+    try:
+        session.add(retry)
+        session.commit()
+        session.refresh(retry)
+    except SQLAlchemyError as error:
+        session.rollback()
+        logger.exception("Failed to persist repair retry")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "repair_retry_persistence_failed"},
+        ) from error
+    return RepairRetryResponse(
+        id=retry.id,
+        workspace_id=retry.workspace_id,
+        status=retry.status,
+        created_at=retry.created_at,
+        attempt_number=retry.attempt_number,
+        retry_of_run_id=previous_run.id,
+        issue_text=retry.issue_text,
+        proof_card_available=False,
         context_file_count=len(context.files),
         context_truncated=context.truncated,
         context_total_bytes=context.total_bytes,
@@ -863,4 +1105,263 @@ def reject_patch(
         patch_id=proposal.id,
         status=run.status,
         action="rejected",
+    )
+
+
+@router.get(
+    "/{workspace_id}/runs/{run_id}/proof-card",
+    response_model=ProofCard,
+)
+def get_proof_card(
+    workspace_id: UUID,
+    run_id: UUID,
+    workspace: Workspace = Depends(require_workspace_access),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> ProofCard:
+    run = session.get(RepairRun, run_id)
+    if run is None or run.workspace_id != workspace.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "repair_run_not_found"},
+        )
+    if run.status not in REPORTABLE_RUN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "proof_card_not_ready", "status": run.status},
+        )
+    existing_report = session.exec(select(ProofReport).where(ProofReport.run_id == run.id)).first()
+    if existing_report is not None:
+        return ProofCard.model_validate(existing_report.payload)
+
+    snapshot = session.exec(
+        select(SourceSnapshot).where(SourceSnapshot.workspace_id == workspace.id)
+    ).first()
+    proposal = session.exec(select(PatchProposal).where(PatchProposal.run_id == run.id)).first()
+    stages = list(session.exec(select(PipelineStage).where(PipelineStage.run_id == run.id)).all())
+    stage_by_name = {stage.stage: stage for stage in stages}
+    executions = list(
+        session.exec(select(TestExecution).where(TestExecution.run_id == run.id)).all()
+    )
+
+    risk_flags: list[dict[str, object]] = []
+    if proposal is not None:
+        risk_flags.extend(proposal.risk_flags)
+    reviewer_stage = stage_by_name.get("reviewer")
+    if reviewer_stage is not None and reviewer_stage.output is not None:
+        reviewer_flags = reviewer_stage.output.get("risk_flags", [])
+        if isinstance(reviewer_flags, list):
+            risk_flags.extend(item for item in reviewer_flags if isinstance(item, dict))
+
+    analyst_stage = stage_by_name.get("analyst")
+    planner_stage = stage_by_name.get("planner")
+    stage_failed = any(stage.status == "failed" for stage in stages)
+    patch_data = proposal.model_dump(mode="json") if proposal is not None else None
+    card = build_proof_card(
+        workspace_id=workspace.id,
+        run_id=run.id,
+        created_at=utc_now(),
+        run_status=run.status,
+        provider_mode=run.provider_mode,
+        context_bundle=run.context_bundle,
+        diagnosis=analyst_stage.output if analyst_stage is not None else None,
+        planner_output=planner_stage.output if planner_stage is not None else None,
+        patch_data=patch_data,
+        executions=executions,
+        snapshot_hash=snapshot.archive_hash if snapshot is not None else None,
+        patch_validation_passed=(
+            proposal.validation_status == "passed" if proposal is not None else None
+        ),
+        patch_approved=proposal is not None and proposal.approval_status == "approved",
+        patch_applied=(
+            proposal is not None
+            and proposal.approval_status == "approved"
+            and proposal.validation_status == "passed"
+            and (
+                settings.workspace_root.resolve()
+                / str(workspace.id)
+                / "working-copies"
+                / str(run.id)
+                / str(proposal.id)
+            ).is_dir()
+        ),
+        provider_stage_failed=stage_failed,
+        runner_available=False,
+        runner_image=settings.runner_image,
+        risk_flags=risk_flags,
+        settings=settings,
+    )
+
+    report = ProofReport(
+        workspace_id=workspace.id,
+        run_id=run.id,
+        payload=card.model_dump(mode="json"),
+        report_hash=card.report_hash,
+        manifest_hash=card.manifest_hash,
+        created_at=card.created_at,
+    )
+    try:
+        session.add(report)
+        session.commit()
+    except SQLAlchemyError as error:
+        session.rollback()
+        logger.exception("Failed to persist repair Proof Card")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "proof_card_persistence_failed"},
+        ) from error
+    return card
+
+
+@router.get(
+    "/{workspace_id}/runs/{run_id}/artifacts/{artifact_name}",
+    response_model=None,
+)
+def get_run_artifact(
+    workspace_id: UUID,
+    run_id: UUID,
+    artifact_name: str,
+    workspace: Workspace = Depends(require_workspace_access),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    run = session.get(RepairRun, run_id)
+    if run is None or run.workspace_id != workspace.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "repair_run_not_found"},
+        )
+
+    if artifact_name == "patch.diff":
+        proposal = session.exec(select(PatchProposal).where(PatchProposal.run_id == run.id)).first()
+        if proposal is None or proposal.unified_diff is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "artifact_not_found"},
+            )
+        return Response(
+            content=proposal.unified_diff,
+            media_type="text/x-diff; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="patch.diff"'},
+        )
+
+    report = session.exec(select(ProofReport).where(ProofReport.run_id == run.id)).first()
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "artifact_not_found"},
+        )
+    if artifact_name == "report.json":
+        return Response(
+            content=canonical_json_bytes(report.payload),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="report.json"'},
+        )
+    if artifact_name == "manifest.json":
+        manifest = report.payload.get("evidence_manifest")
+        if not isinstance(manifest, dict):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "artifact_not_found"},
+            )
+        return Response(
+            content=canonical_json_bytes(manifest),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="manifest.json"'},
+        )
+    if artifact_name == "repaired.zip":
+        proposal = session.exec(select(PatchProposal).where(PatchProposal.run_id == run.id)).first()
+        if proposal is None or proposal.approval_status != "approved":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "artifact_not_found"},
+            )
+        working_copy = (
+            settings.workspace_root.resolve()
+            / str(workspace.id)
+            / "working-copies"
+            / str(run.id)
+            / str(proposal.id)
+        )
+        if not working_copy.is_dir():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "artifact_not_found"},
+            )
+        archive_file = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode="w+b")
+        try:
+            with zipfile.ZipFile(
+                archive_file,
+                mode="w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=6,
+            ) as archive:
+                for file_path in sorted(working_copy.rglob("*")):
+                    if file_path.is_symlink():
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail={"code": "unsafe_repaired_workspace"},
+                        )
+                    if not file_path.is_file():
+                        continue
+                    relative_path = file_path.relative_to(working_copy)
+                    if any(part in {"", ".", ".."} for part in relative_path.parts):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail={"code": "unsafe_repaired_workspace"},
+                        )
+                    archive.write(file_path, arcname=relative_path.as_posix())
+            archive_file.seek(0)
+        except HTTPException:
+            archive_file.close()
+            raise
+        except (OSError, zipfile.LargeZipFile) as error:
+            archive_file.close()
+            logger.exception("Failed to prepare repaired workspace archive")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "artifact_generation_failed"},
+            ) from error
+
+        def stream_archive() -> Iterator[bytes]:
+            try:
+                while chunk := archive_file.read(64 * 1024):
+                    yield chunk
+            finally:
+                archive_file.close()
+
+        return StreamingResponse(
+            stream_archive(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="repaired-project.zip"',
+            },
+        )
+
+    if artifact_name.startswith("logs-") and artifact_name.endswith(".txt"):
+        phase = artifact_name[5:-4]
+        if phase not in {"baseline", "targeted", "regression"}:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "artifact_not_found"},
+            )
+        checks = report.payload.get("checks")
+        if isinstance(checks, list):
+            for check in checks:
+                if (
+                    isinstance(check, dict)
+                    and check.get("phase") == phase
+                    and check.get("status") != "not_run"
+                ):
+                    content = str(check.get("output", ""))
+                    return Response(
+                        content=content,
+                        media_type="text/plain; charset=utf-8",
+                        headers={
+                            "Content-Disposition": f'attachment; filename="{phase}.txt"',
+                        },
+                    )
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={"code": "artifact_not_found"},
     )

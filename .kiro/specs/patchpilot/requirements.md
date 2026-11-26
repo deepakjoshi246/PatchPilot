@@ -138,13 +138,15 @@ only the explicitly approved test command runs.
 ### R6 — Deterministic verdict and Proof Card
 
 **R6.1 — NEEDS_REVIEW conditions** — **Given** any of the following: the patch has not
-been approved, the runner is unavailable, the baseline execution record is absent or does
+been approved or has not been applied cleanly, the runner is unavailable, the baseline execution record is absent or does
 not reproduce the original failure, any required execution is absent or timed out, a
 blocking risk flag is present, or a required evidence hash is absent,
 **when** verdict policy runs, **then** the verdict is `NEEDS_REVIEW` and the specific
 blocking reason is recorded and visible. A passing baseline is not a reproduced failure.
+Patch-validation or provider-stage failure takes precedence over the unapproved-patch
+condition and produces `FAILED`.
 
-**R6.2 — FAILED conditions** — **Given** patch validation has failed or a required
+**R6.2 — FAILED conditions** — **Given** patch validation or a provider stage has failed, or a required
 targeted-test or regression-test execution recorded a non-zero exit code, **when** verdict
 policy runs, **then** the verdict is `FAILED` with the specific failing check identified.
 
@@ -177,8 +179,9 @@ The manifest includes the source snapshot hash, patch hash, per-phase redacted t
 hashes, commands and exit codes, UTC timestamps, runner image tag/digest when available,
 verdict-policy version, and report-schema version. The manifest hash is computed over
 those canonical manifest bytes and stored separately; it is not embedded in the manifest
-itself. The report payload hash excludes its own hash field and the detached manifest
-hash, avoiding a circular hash dependency.
+itself. The report payload hash excludes its own hash field, the detached manifest hash,
+and the manifest's `report_hash` slot. The resulting report payload hash is then placed in
+that slot before computing the detached manifest hash, avoiding a circular dependency.
 
 **R6.6 — Mock-mode labelling** — **Given** the deterministic mock provider is active,
 **when** any stage output or Proof Card is displayed, **then** every screen and artifact

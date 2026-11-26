@@ -24,15 +24,20 @@ class Workspace(SQLModel, table=True):
 class RepairRun(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     workspace_id: UUID = Field(foreign_key="workspace.id", index=True)
+    retry_of_run_id: UUID | None = Field(default=None, foreign_key="repairrun.id")
     issue_text: str
     stack_trace: str | None = None
     test_name: str | None = None
+    test_command: str | None = None
+    test_command_evidence: str | None = None
+    test_command_confirmed: bool = False
     reproduction_steps: str | None = None
     context_bundle: dict[str, object] | None = Field(
         default=None,
         sa_column=Column(JSON, nullable=True),
     )
     provider_mode: str = "mock"
+    attempt_number: int = 1
     created_at: datetime = Field(default_factory=utc_now)
     status: str = "created"
 
@@ -102,4 +107,35 @@ class ReviewEvent(SQLModel, table=True):
     run_id: UUID = Field(foreign_key="repairrun.id", index=True)
     patch_id: UUID = Field(foreign_key="patchproposal.id", index=True)
     action: str
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class TestExecution(SQLModel, table=True):
+    __test__ = False
+
+    __table_args__ = (UniqueConstraint("run_id", "phase", name="uq_testexecution_run_phase"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    run_id: UUID = Field(foreign_key="repairrun.id", index=True)
+    phase: str
+    command: str
+    exit_code: int | None = None
+    duration_ms: int
+    timed_out: bool = False
+    output: str
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ProofReport(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint("run_id", name="uq_proofreport_run"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    workspace_id: UUID = Field(foreign_key="workspace.id", index=True)
+    run_id: UUID = Field(foreign_key="repairrun.id", index=True)
+    payload: dict[str, object] = Field(
+        default_factory=dict,
+        sa_column=Column(JSON, nullable=False),
+    )
+    report_hash: str
+    manifest_hash: str
     created_at: datetime = Field(default_factory=utc_now)

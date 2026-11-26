@@ -290,8 +290,8 @@ Evaluated in order; first matching condition wins:
 
 | Priority | Condition | Verdict |
 |---|---|---|
-| 1 | Patch not approved | `NEEDS_REVIEW` |
-| 2 | Patch validation failed | `FAILED` |
+| 1 | Patch validation or provider stage failed | `FAILED` |
+| 2 | Patch not approved or not applied cleanly | `NEEDS_REVIEW` |
 | 3 | Runner unavailable | `NEEDS_REVIEW` |
 | 4 | Baseline execution absent or timed out | `NEEDS_REVIEW` |
 | 5 | Baseline did NOT reproduce the failure (exit 0 before patch) | `NEEDS_REVIEW` |
@@ -303,7 +303,10 @@ Evaluated in order; first matching condition wins:
 | 11 | Any required source, patch, per-phase log, report, or manifest evidence hash absent | `NEEDS_REVIEW` |
 | 12 | All above conditions clear | `VERIFIED` |
 
-Policy version is recorded in the `ProofReport`. The model cannot influence this table.
+Policy version is recorded in the `ProofReport`. Provider/model output cannot influence
+this table. The report payload hash is computed with its own hash field, detached
+manifest hash, and the manifest's `report_hash` slot omitted; that payload hash is then
+inserted into the manifest before computing the detached manifest hash.
 
 ---
 

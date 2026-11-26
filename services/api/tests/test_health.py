@@ -24,6 +24,8 @@ def test_health_reports_database_readiness(tmp_path) -> None:
         "pipelinestage",
         "patchproposal",
         "reviewevent",
+        "testexecution",
+        "proofreport",
     } <= table_names
 
 
@@ -63,7 +65,12 @@ def test_existing_database_gets_phase_3b_columns(tmp_path) -> None:
     assert {
         "stack_trace",
         "test_name",
+        "test_command",
+        "test_command_evidence",
+        "test_command_confirmed",
         "reproduction_steps",
         "context_bundle",
         "provider_mode",
+        "retry_of_run_id",
+        "attempt_number",
     } <= repair_run_columns

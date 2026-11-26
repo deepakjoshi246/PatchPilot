@@ -102,6 +102,9 @@
 - [x] Detect `package.json` → Node stack.
 - [x] Return candidate test commands with the specific manifest file as evidence.
 - [x] Mark commands outside the safe allowlist as `requires_confirmation: true`.
+- [x] Validate selected suggestions against workspace inventory and require explicit
+      confirmation for commands outside the safe allowlist; persist the selection and
+      carry it forward to retry attempts. Commands remain unexecuted.
 - [x] `POST /workspaces/{id}/runs` — create `RepairRun` from bug description, optional
       trace, test name, reproduction.
 - [x] Context builder: select bounded relevant snippets, apply secret-pattern redaction,
@@ -183,9 +186,9 @@ Each stage is a separate, independently testable unit:
 
 ## Phase 3F — Verdict policy and Proof Card
 
-- [ ] Implement deterministic verdict policy table (12-condition priority order from
+- [x] Implement deterministic verdict policy table (12-condition priority order from
       design) with no model input.
-- [ ] Unit tests covering every branch:
+- [x] Unit tests covering every branch:
       - Unapproved patch → `NEEDS_REVIEW`
       - Patch validation failed → `FAILED`
       - Runner unavailable → `NEEDS_REVIEW`
@@ -198,18 +201,18 @@ Each stage is a separate, independently testable unit:
       - Blocking risk flag → `NEEDS_REVIEW`
       - Any hash absent → `NEEDS_REVIEW`
       - All clear → `VERIFIED`
-- [ ] Property test: for any combination of missing/failed/timed-out required evidence,
+- [x] Property test: for any combination of missing/failed/timed-out required evidence,
       `VERIFIED` is never produced.
-- [ ] Evidence service: canonicalize manifest JSON (recursively sorted keys, no
+- [x] Evidence service: canonicalize manifest JSON (recursively sorted keys, no
       insignificant whitespace, UTF-8); compute source, patch, per-phase log, report,
       and detached manifest SHA-256 values without a circular dependency.
-- [ ] Proof Card builder: assemble `ProofReport` with all required fields; compute
-      `report_hash` last.
-- [ ] Canonical hash stability test: same inputs in different insertion order produce
+- [x] Proof Card builder: assemble `ProofReport` with all required fields; hash the report
+      payload before inserting its hash into the manifest, then hash the detached manifest.
+- [x] Canonical hash stability test: same inputs in different insertion order produce
       identical hash.
-- [ ] `GET /runs/{id}/proof-card` — return `ProofReport`; enforce workspace-scoped
+- [x] `GET /runs/{id}/proof-card` — return `ProofReport`; enforce workspace-scoped
       authorization.
-- [ ] Allowlisted artifact endpoints: patch diff, redacted log, report JSON, evidence
+- [x] Allowlisted artifact endpoints: patch diff, redacted log, report JSON, evidence
       manifest, repaired ZIP; workspace-scoped; no host paths in response.
 
 ---
@@ -241,8 +244,8 @@ Each stage is a separate, independently testable unit:
       controls; no action possible without explicit approval.
 - [ ] Proof Card screen: verdict badge, mock/real label, snapshot/patch/per-phase-log/
       report/manifest hash evidence, policy/schema version, check matrix, download links.
-- [ ] Repair history screen: list of all runs for a workspace with verdict, timestamp,
-      and link to Proof Card.
+- [x] Repair history screen: list of runs for a workspace with status, timestamp,
+      retry actions, and links to available Proof Cards.
 - [ ] All backend-driven status labels; loading, empty, error, timeout, retry, and
       skipped-check states present for every data-dependent component.
 - [ ] Visible mock/demo banner when deterministic mock provider is active.
