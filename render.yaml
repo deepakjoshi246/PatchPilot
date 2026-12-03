@@ -25,7 +25,7 @@ services:
     name: patchpilot-web
     runtime: node
     plan: free
-    buildCommand: cd apps/web && npm ci && npm run build
+    buildCommand: cd apps/web && npm install --no-audit --no-fund && npm run build
     startCommand: cd apps/web && npm run start -- --hostname 0.0.0.0
     healthCheckPath: /
     envVars:
