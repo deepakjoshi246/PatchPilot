@@ -8,13 +8,15 @@ import zipfile
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlmodel import Session, select
 
 from patchpilot_api.archive.service import ArchiveValidationError, extract_archive
@@ -53,6 +55,8 @@ logger = logging.getLogger("patchpilot.api.workspaces")
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 bearer_scheme = HTTPBearer(auto_error=False)
 REPORTABLE_RUN_STATUSES = {"failed", "needs_review", "rejected", "verified"}
+retry_reservation_lock = Lock()
+pipeline_start_lock = Lock()
 
 
 class WorkspaceCreateRequest(BaseModel):
@@ -665,6 +669,47 @@ def retry_repair_run(
             detail={"code": "source_snapshot_required"},
         )
 
+    retry_reservation_lock.acquire()
+    existing_retry = session.exec(
+        select(RepairRun).where(RepairRun.retry_of_run_id == previous_run.id)
+    ).first()
+    if existing_retry is not None:
+        retry_reservation_lock.release()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "repair_retry_already_created"},
+        )
+
+    runs = session.exec(select(RepairRun).where(RepairRun.workspace_id == workspace.id)).all()
+    runs_by_id = {run.id: run for run in runs}
+    root_run = previous_run
+    seen_run_ids = {root_run.id}
+    while root_run.retry_of_run_id is not None:
+        parent = runs_by_id.get(root_run.retry_of_run_id)
+        if parent is None or parent.id in seen_run_ids:
+            break
+        root_run = parent
+        seen_run_ids.add(root_run.id)
+
+    def belongs_to_request(candidate: RepairRun) -> bool:
+        candidate_root = candidate
+        seen_ids = {candidate_root.id}
+        while candidate_root.retry_of_run_id is not None:
+            parent = runs_by_id.get(candidate_root.retry_of_run_id)
+            if parent is None or parent.id in seen_ids:
+                break
+            candidate_root = parent
+            seen_ids.add(candidate_root.id)
+        return candidate_root.id == root_run.id
+
+    request_runs = [candidate for candidate in runs if belongs_to_request(candidate)]
+    if len(request_runs) >= settings.ai_max_repair_attempts:
+        retry_reservation_lock.release()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "repair_attempt_limit_reached"},
+        )
+
     snapshot_root = settings.workspace_root.resolve() / str(workspace.id) / str(snapshot.id)
     try:
         context = build_context_bundle(
@@ -677,6 +722,7 @@ def retry_repair_run(
             settings=settings,
         )
     except ContextBuildError as error:
+        retry_reservation_lock.release()
         logger.error("Failed to build context for repair retry")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -686,7 +732,7 @@ def retry_repair_run(
     retry = RepairRun(
         workspace_id=workspace.id,
         retry_of_run_id=previous_run.id,
-        attempt_number=previous_run.attempt_number + 1,
+        attempt_number=max(candidate.attempt_number for candidate in request_runs) + 1,
         issue_text=context.issue_text,
         stack_trace=context.stack_trace or None,
         test_name=context.test_name or None,
@@ -701,13 +747,22 @@ def retry_repair_run(
         session.add(retry)
         session.commit()
         session.refresh(retry)
+    except IntegrityError as error:
+        retry_reservation_lock.release()
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "repair_attempt_limit_reached"},
+        ) from error
     except SQLAlchemyError as error:
+        retry_reservation_lock.release()
         session.rollback()
         logger.exception("Failed to persist repair retry")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"code": "repair_retry_persistence_failed"},
         ) from error
+    retry_reservation_lock.release()
     return RepairRetryResponse(
         id=retry.id,
         workspace_id=retry.workspace_id,
@@ -744,8 +799,34 @@ async def execute_repair_pipeline(
     if run.status != "created" or run.provider_mode != settings.provider_mode:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"code": "repair_run_not_ready", "status": run.status},
+            detail={
+                "code": (
+                    "repair_run_already_started"
+                    if run.status
+                    in {"inspecting", "diagnosing", "planning", "reviewing", "awaiting_review"}
+                    else "repair_run_not_ready"
+                ),
+                "status": run.status,
+            },
         )
+
+    with pipeline_start_lock:
+        claimed = session.exec(
+            update(RepairRun)
+            .where(
+                RepairRun.id == run.id,  # type: ignore[arg-type]
+                RepairRun.status == "created",  # type: ignore[arg-type]
+                RepairRun.provider_mode == settings.provider_mode,  # type: ignore[arg-type]
+            )
+            .values(status="inspecting")
+        )
+        if getattr(claimed, "rowcount", 0) != 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "repair_run_already_started", "status": run.status},
+            )
+        session.commit()
+        session.refresh(run)
 
     try:
         context, inventory = validate_run_context(run, workspace.project_metadata)
@@ -756,14 +837,24 @@ async def execute_repair_pipeline(
             detail={"code": "stored_context_invalid"},
         ) from error
 
+    snapshot = session.exec(
+        select(SourceSnapshot).where(SourceSnapshot.workspace_id == workspace.id)
+    ).first()
+    if snapshot is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "source_snapshot_required"},
+        )
+
     try:
         await execute_pipeline(
             session=session,
             run=run,
             context=context,
             inventory=inventory,
+            file_manifest=snapshot.file_manifest,
             provider=provider,
-            timeout_seconds=settings.provider_timeout_seconds,
+            settings=settings,
         )
     except PipelineStageFailure as error:
         raise HTTPException(

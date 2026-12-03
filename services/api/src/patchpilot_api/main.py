@@ -1,17 +1,22 @@
 import logging
-from collections.abc import AsyncIterator
+import time
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, select
+from starlette.responses import Response
 
 from patchpilot_api.config import Settings
 from patchpilot_api.db import create_database_engine, create_database_tables
-from patchpilot_api.providers.interface import ProviderInterface
-from patchpilot_api.providers.mock import DeterministicMockProvider
+from patchpilot_api.providers.factory import create_provider
+from patchpilot_api.providers.interface import ProviderInterface, ProviderUnavailableError
 from patchpilot_api.workspaces import router as workspaces_router
 
 logger = logging.getLogger("patchpilot.api")
@@ -23,16 +28,22 @@ def create_app(
 ) -> FastAPI:
     app_settings = settings or Settings()
     engine = create_database_engine(app_settings)
+    active_provider = provider if provider is not None else create_provider(app_settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         create_database_tables(engine)
-        yield
+        try:
+            yield
+        finally:
+            await active_provider.aclose()
 
     app = FastAPI(title="PatchPilot API", version="0.1.0", lifespan=lifespan)
     app.state.database_engine = engine
     app.state.settings = app_settings
-    app.state.provider = provider if provider is not None else DeterministicMockProvider()
+    app.state.provider = active_provider
+    mutation_requests: dict[str, deque[float]] = {}
+    mutation_requests_lock = Lock()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=app_settings.allowed_origins,
@@ -40,6 +51,29 @@ def create_app(
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type", "Authorization"],
     )
+
+    @app.middleware("http")
+    async def limit_mutating_api_requests(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.method != "POST" or not request.url.path.startswith("/api/"):
+            return await call_next(request)
+
+        client_key = request.client.host if request.client else "unknown"
+        cutoff = time.monotonic() - 60
+        with mutation_requests_lock:
+            bucket = mutation_requests.setdefault(client_key, deque())
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= app_settings.api_rate_limit_per_minute:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": {"code": "api_rate_limit_exceeded"}},
+                    headers={"Retry-After": "60"},
+                )
+            bucket.append(time.monotonic())
+        return await call_next(request)
 
     @app.get("/api/health")
     def health(request: Request) -> dict[str, str]:
@@ -54,6 +88,17 @@ def create_app(
                 detail={"code": "database_unavailable"},
             ) from error
         return {"status": "ok", "database": "ok"}
+
+    @app.get("/api/ai/models")
+    async def available_ai_models() -> dict[str, object]:
+        try:
+            models = await active_provider.list_models()
+        except ProviderUnavailableError as error:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": error.error_code},
+            ) from error
+        return {"provider": app_settings.provider_mode, "models": models}
 
     app.include_router(workspaces_router, prefix="/api")
 

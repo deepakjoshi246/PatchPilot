@@ -48,6 +48,16 @@ def create_database_tables(engine: Engine) -> None:
             connection.execute(
                 text(
                     """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_repairrun_retry_attempt
+                    ON repairrun(retry_of_run_id, attempt_number)
+                    WHERE retry_of_run_id IS NOT NULL
+                    """
+                )
+            )
+
+            connection.execute(
+                text(
+                    """
                     CREATE TRIGGER IF NOT EXISTS source_snapshot_no_update
                     BEFORE UPDATE ON sourcesnapshot
                     BEGIN

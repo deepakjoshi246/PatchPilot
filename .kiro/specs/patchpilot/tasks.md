@@ -135,6 +135,13 @@ Each stage is a separate, independently testable unit:
       against safe allowlist; on failure → `failed`.
 - [x] **Orchestrator** — run stages in sequence; persist `PipelineStage` record for each;
       malformed or timed-out provider output cannot advance to the next stage.
+- [x] **Nebius provider** — use the OpenAI-compatible API, discover model IDs from the
+      provider catalog, validate typed outputs, and preserve mock mode.
+- [x] Keep Inspector and Test Strategist deterministic; use Nebius for diagnosis and
+      planning, and call Reviewer only when deterministic risk analysis requires it.
+- [x] Persist per-attempt provider/model, token usage when available, latency, status,
+      workspace, run, and stage metadata without prompts or source content.
+- [x] Enforce at most two retries per provider request and three repair attempts per issue.
 - [x] Unit tests: each stage happy path, schema-invalid response → `failed`, timeout →
       `failed`, partial output does not influence subsequent stage.
 - [ ] Replace the deliberately non-actionable mock outputs with demo-fixture-specific

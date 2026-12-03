@@ -53,7 +53,7 @@ patchpilot/
 │   │   │   ├── archive/         # upload, extraction, snapshot hashing
 │   │   │   ├── detection/       # project stack + test command detection
 │   │   │   ├── context/         # bounded context builder + redaction
-│   │   │   ├── provider/        # provider interface + mock implementation
+│   │   │   ├── providers/       # provider interface, mock, and Nebius implementation
 │   │   │   ├── pipeline/        # inspector, analyst, planner, reviewer, strategist
 │   │   │   ├── patch/           # diff parsing, validation, risk analysis
 │   │   │   ├── runner/          # runner client (sends jobs to services/runner)
@@ -190,6 +190,16 @@ identity, so archived files are always materialized independently.
 | status | enum | `pending → running → completed → failed` |
 | output | JSON | validated against stage-specific schema |
 | started_at / completed_at | datetime | |
+
+### AIUsageRecord
+| Field | Type | Notes |
+|---|---|---|
+| workspace_id / run_id | FK | scopes usage to a workspace repair |
+| stage | str | pipeline stage that made the inference request |
+| provider / model | str | provider and catalog-selected model |
+| attempt | int | bounded retry attempt number |
+| input_tokens / output_tokens | int \| null | recorded when supplied by the provider |
+| latency_ms / request_status | int / enum | per-request outcome and latency |
 
 ### Diagnosis
 | Field | Type | Notes |
@@ -343,9 +353,14 @@ class ProviderInterface(Protocol):
     def strategize(self, context: StrategistInput) -> StrategistOutput: ...
 ```
 
-The deterministic mock provider returns fixture-based outputs for the bundled demo bug.
-A real provider can be substituted by setting an environment variable; the backend
-validates its output against the same schemas.
+The deterministic mock provider remains the default. The optional Nebius provider uses
+the OpenAI-compatible chat-completions API and retrieves available model IDs from the
+provider catalog; the model ID is configuration, never a hardcoded assumption. API keys
+remain backend-only, and structured responses are validated against the same Pydantic
+schemas. Inspector and Test Strategist are deterministic. For ordinary Nebius repairs,
+only Analyst and Planner call the model; Reviewer is called only for deterministic
+high-risk changes. Provider retries are capped at two and repair attempts at three.
+Per-attempt usage metadata is persisted without prompts or source content.
 
 Provider output never grants execution permission, approval, or verdict authority.
 

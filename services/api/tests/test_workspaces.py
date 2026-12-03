@@ -4,6 +4,7 @@ import io
 import os
 import stat
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
 import pytest
@@ -14,6 +15,7 @@ from sqlmodel import Session, select
 from patchpilot_api.config import Settings
 from patchpilot_api.main import create_app
 from patchpilot_api.models import (
+    AIUsageRecord,
     PatchProposal,
     PipelineStage,
     ProofReport,
@@ -27,10 +29,12 @@ from patchpilot_api.patches.service import PatchValidationError, validate_patch
 from patchpilot_api.providers.interface import ProviderUnavailableError
 from patchpilot_api.providers.mock import DeterministicMockProvider
 from patchpilot_api.providers.schemas import (
+    AnalystInput,
     InspectorInput,
     InspectorOutput,
     PlannerInput,
     PlannerOutput,
+    ProviderRequestUsage,
     ReviewerInput,
     ReviewerOutput,
 )
@@ -253,6 +257,94 @@ def test_run_context_respects_total_byte_budget(tmp_path) -> None:
     assert response.json()["context_truncated"] is True
 
 
+def test_retry_limit_caps_a_request_at_three_attempts(tmp_path) -> None:
+    client = make_client(tmp_path, ai_max_repair_attempts=3)
+    archive = make_zip([("main.py", b"pass\n")])
+
+    with client:
+        workspace = create_workspace(client)
+        upload = upload_archive(client, workspace, archive, workspace["access_token"])
+        current_run = create_run(client, workspace)
+        headers = {"Authorization": f"Bearer {workspace['access_token']}"}
+
+        for expected_attempt in (2, 3):
+            with Session(client.app.state.database_engine) as session:
+                stored_run = session.get(RepairRun, UUID(current_run["id"]))
+                assert stored_run is not None
+                stored_run.status = "failed"
+                session.add(stored_run)
+                session.commit()
+
+            retry = client.post(
+                f"/api/workspaces/{workspace['id']}/runs/{current_run['id']}/retry",
+                headers=headers,
+            )
+            assert retry.status_code == 201
+            current_run = retry.json()
+            assert current_run["attempt_number"] == expected_attempt
+
+        with Session(client.app.state.database_engine) as session:
+            stored_run = session.get(RepairRun, UUID(current_run["id"]))
+            assert stored_run is not None
+            stored_run.status = "failed"
+            session.add(stored_run)
+            session.commit()
+
+        exceeded = client.post(
+            f"/api/workspaces/{workspace['id']}/runs/{current_run['id']}/retry",
+            headers=headers,
+        )
+
+    assert upload.status_code == 201
+    assert exceeded.status_code == 409
+    assert exceeded.json()["detail"]["code"] == "repair_attempt_limit_reached"
+
+
+def test_concurrent_pipeline_starts_are_accepted_once(tmp_path) -> None:
+    client = make_client(tmp_path)
+    archive = make_zip([("main.py", b"pass\n")])
+
+    with client:
+        workspace = create_workspace(client)
+        upload = upload_archive(client, workspace, archive, workspace["access_token"])
+        run = create_run(client, workspace)
+        headers = {"Authorization": f"Bearer {workspace['access_token']}"}
+        endpoint = f"/api/workspaces/{workspace['id']}/runs/{run['id']}/pipeline"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _: client.post(endpoint, headers=headers), range(2)))
+
+    assert upload.status_code == 201
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    assert [
+        response.json()["detail"]["code"] for response in responses if response.status_code == 409
+    ] == ["repair_run_already_started"]
+
+
+def test_concurrent_retries_cannot_duplicate_attempt_numbers(tmp_path) -> None:
+    client = make_client(tmp_path, ai_max_repair_attempts=3)
+    archive = make_zip([("main.py", b"pass\n")])
+
+    with client:
+        workspace = create_workspace(client)
+        upload = upload_archive(client, workspace, archive, workspace["access_token"])
+        run = create_run(client, workspace)
+        headers = {"Authorization": f"Bearer {workspace['access_token']}"}
+        with Session(client.app.state.database_engine) as session:
+            stored_run = session.get(RepairRun, UUID(run["id"]))
+            assert stored_run is not None
+            stored_run.status = "failed"
+            session.add(stored_run)
+            session.commit()
+
+        endpoint = f"/api/workspaces/{workspace['id']}/runs/{run['id']}/retry"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _: client.post(endpoint, headers=headers), range(2)))
+
+    assert upload.status_code == 201
+    assert sum(response.status_code == 201 for response in responses) == 1
+
+
 def test_non_allowlisted_test_command_requires_manifest_match_and_confirmation(
     tmp_path,
 ) -> None:
@@ -432,6 +524,59 @@ class ReviewableMockProvider(DeterministicMockProvider):
         )
 
 
+class MeteredNebiusProvider(ReviewableMockProvider):
+    def __init__(self, unified_diff: str = _REVIEWABLE_DIFF) -> None:
+        self.unified_diff = unified_diff
+        self.calls: list[str] = []
+
+    async def diagnose(self, context: AnalystInput):
+        self.calls.append("diagnose")
+        output = await super().diagnose(context)
+        return output.model_copy(
+            update={
+                "provider": "nebius",
+                "model": "catalog-test-model",
+                "is_mock": False,
+                "disclaimer": None,
+                "request_attempts": [
+                    ProviderRequestUsage(
+                        attempt=1,
+                        input_tokens=17,
+                        output_tokens=9,
+                        latency_ms=35,
+                        request_status="succeeded",
+                    )
+                ],
+            }
+        )
+
+    async def plan(self, context: PlannerInput) -> PlannerOutput:
+        self.calls.append("plan")
+        output = await super().plan(context)
+        return output.model_copy(
+            update={
+                "unified_diff": self.unified_diff,
+                "provider": "nebius",
+                "model": "catalog-test-model",
+                "is_mock": False,
+                "disclaimer": None,
+                "request_attempts": [
+                    ProviderRequestUsage(
+                        attempt=1,
+                        input_tokens=27,
+                        output_tokens=14,
+                        latency_ms=45,
+                        request_status="succeeded",
+                    )
+                ],
+            }
+        )
+
+    async def review(self, context: ReviewerInput) -> ReviewerOutput:
+        self.calls.append("review")
+        return await super().review(context)
+
+
 @pytest.mark.parametrize(
     ("provider", "settings", "expected_error"),
     [
@@ -507,6 +652,120 @@ def test_invalid_later_stage_does_not_run_following_stages(tmp_path) -> None:
         "failed",
     ]
     assert stages[-1].output is None
+
+
+@pytest.mark.parametrize(
+    ("diff", "expected_calls", "expected_risk"),
+    [
+        (_REVIEWABLE_DIFF, ["diagnose", "plan"], None),
+        (
+            "--- /dev/null\n+++ b/added.py\n@@ -0,0 +1 @@\n+value = 1\n",
+            ["diagnose", "plan", "review"],
+            "executable_or_config_added",
+        ),
+    ],
+)
+def test_nebius_pipeline_limits_calls_and_preserves_deterministic_risks(
+    tmp_path,
+    diff: str,
+    expected_calls: list[str],
+    expected_risk: str | None,
+) -> None:
+    provider = MeteredNebiusProvider(diff)
+    client = make_client(
+        tmp_path,
+        provider=provider,
+        ai_provider="nebius",
+        nebius_api_key="test-key",
+        nebius_model="catalog-test-model",
+    )
+    archive = make_zip([("main.py", b"value = 1\nprint(value)\n")])
+
+    with client:
+        workspace = create_workspace(client)
+        upload = upload_archive(client, workspace, archive, workspace["access_token"])
+        run = create_run(client, workspace)
+        response = client.post(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/pipeline",
+            headers={"Authorization": f"Bearer {workspace['access_token']}"},
+        )
+        with Session(client.app.state.database_engine) as session:
+            usage = session.exec(
+                select(AIUsageRecord).where(AIUsageRecord.run_id == UUID(run["id"]))
+            ).all()
+            reviewer_stage = session.exec(
+                select(PipelineStage).where(
+                    PipelineStage.run_id == UUID(run["id"]),
+                    PipelineStage.stage == "reviewer",
+                )
+            ).one()
+
+    assert upload.status_code == 201
+    assert response.status_code == 200
+    assert provider.calls == expected_calls
+    assert len(usage) == 2
+    assert {(item.provider, item.model) for item in usage} == {("nebius", "catalog-test-model")}
+    assert {(item.input_tokens, item.output_tokens) for item in usage} == {(17, 9), (27, 14)}
+    assert all(item.workspace_id == UUID(workspace["id"]) for item in usage)
+    assert all(item.request_status == "succeeded" for item in usage)
+    reviewer_output = reviewer_stage.output
+    assert reviewer_output is not None
+    if expected_risk is None:
+        assert reviewer_output["risk_flags"] == []
+    else:
+        risk_flags = reviewer_output["risk_flags"]
+        assert isinstance(risk_flags, list)
+        assert expected_risk in [flag["category"] for flag in risk_flags]
+
+
+def test_failed_nebius_request_usage_is_persisted(tmp_path) -> None:
+    class FailedDiagnosisProvider(DeterministicMockProvider):
+        async def diagnose(self, context: AnalystInput):
+            raise ProviderUnavailableError(
+                "provider_timeout",
+                provider="nebius",
+                model="catalog-test-model",
+                request_attempts=[
+                    ProviderRequestUsage(
+                        attempt=1,
+                        input_tokens=8,
+                        output_tokens=None,
+                        latency_ms=90000,
+                        request_status="timed_out",
+                    )
+                ],
+            )
+
+    client = make_client(
+        tmp_path,
+        provider=FailedDiagnosisProvider(),
+        ai_provider="nebius",
+        nebius_api_key="test-key",
+        nebius_model="catalog-test-model",
+    )
+    archive = make_zip([("main.py", b"pass\n")])
+
+    with client:
+        workspace = create_workspace(client)
+        upload = upload_archive(client, workspace, archive, workspace["access_token"])
+        run = create_run(client, workspace)
+        response = client.post(
+            f"/api/workspaces/{workspace['id']}/runs/{run['id']}/pipeline",
+            headers={"Authorization": f"Bearer {workspace['access_token']}"},
+        )
+        with Session(client.app.state.database_engine) as session:
+            usage = session.exec(
+                select(AIUsageRecord).where(AIUsageRecord.run_id == UUID(run["id"]))
+            ).one()
+
+    assert upload.status_code == 201
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "provider_timeout"
+    assert usage.provider == "nebius"
+    assert usage.model == "catalog-test-model"
+    assert usage.input_tokens == 8
+    assert usage.output_tokens is None
+    assert usage.request_status == "timed_out"
 
 
 def test_approved_patch_changes_only_the_working_copy(tmp_path) -> None:

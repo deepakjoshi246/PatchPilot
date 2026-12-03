@@ -21,6 +21,12 @@ from patchpilot_api.providers.schemas import (
 
 
 class DeterministicMockProvider:
+    async def aclose(self) -> None:
+        return None
+
+    async def list_models(self) -> list[str]:
+        return []
+
     async def inspect(self, context: InspectorInput) -> InspectorOutput:
         return InspectorOutput.model_validate(
             {

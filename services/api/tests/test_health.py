@@ -22,11 +22,62 @@ def test_health_reports_database_readiness(tmp_path) -> None:
         "workspacecredential",
         "sourcesnapshot",
         "pipelinestage",
+        "aiusagerecord",
         "patchproposal",
         "reviewevent",
         "testexecution",
         "proofreport",
     } <= table_names
+
+
+def test_ai_settings_load_provider_and_limits_from_environment(monkeypatch) -> None:
+    monkeypatch.setenv("AI_PROVIDER", "nebius")
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-provider-key")
+    monkeypatch.setenv("NEBIUS_MODEL", "model-from-catalog")
+    monkeypatch.setenv("AI_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("AI_MAX_RETRIES", "2")
+    monkeypatch.setenv("AI_MAX_OUTPUT_TOKENS", "4096")
+    monkeypatch.setenv("AI_MAX_REPAIR_ATTEMPTS", "3")
+    monkeypatch.setenv("AI_ENABLE_REVIEW", "true")
+    monkeypatch.setenv("AI_MOCK_MODE", "false")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.provider_mode == "nebius"
+    assert settings.nebius_api_key.get_secret_value() == "test-provider-key"
+    assert settings.nebius_model == "model-from-catalog"
+    assert settings.ai_timeout_seconds == 90
+    assert settings.ai_max_retries == 2
+    assert settings.ai_max_output_tokens == 4096
+    assert settings.ai_max_repair_attempts == 3
+    assert settings.ai_enable_review is True
+    assert settings.provider_stage_timeout_seconds == 2 * (90 * 3 + 0.75) + 1
+
+
+def test_ai_mock_mode_overrides_configured_provider(monkeypatch) -> None:
+    monkeypatch.setenv("AI_PROVIDER", "nebius")
+    monkeypatch.setenv("AI_MOCK_MODE", "true")
+
+    assert Settings(_env_file=None).provider_mode == "mock"
+
+
+def test_mutating_api_requests_are_rate_limited(tmp_path) -> None:
+    database_path = (tmp_path / "rate-limit.db").as_posix()
+    app = create_app(
+        Settings(
+            database_url=f"sqlite:///{database_path}",
+            api_rate_limit_per_minute=1,
+        )
+    )
+
+    with TestClient(app) as client:
+        first = client.post("/api/workspaces", json={"name": "first"})
+        second = client.post("/api/workspaces", json={"name": "second"})
+
+    assert first.status_code == 201
+    assert second.status_code == 429
+    assert second.json()["detail"]["code"] == "api_rate_limit_exceeded"
+    assert second.headers["retry-after"] == "60"
 
 
 def test_existing_database_gets_phase_3b_columns(tmp_path) -> None:

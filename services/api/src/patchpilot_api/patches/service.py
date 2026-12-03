@@ -349,6 +349,26 @@ def validate_patch(
     )
 
 
+def analyze_patch_risks(
+    unified_diff: str,
+    file_manifest: dict[str, int],
+    max_files: int,
+    max_path_depth: int,
+) -> tuple[bool, list[PatchRiskFlag]]:
+    try:
+        parsed = validate_patch(unified_diff, file_manifest, max_files, max_path_depth)
+    except PatchValidationError as error:
+        risks = error.risk_flags or [
+            PatchRiskFlag(
+                category="invalid_patch",
+                severity="blocking",
+                detail="Planner output failed deterministic patch validation.",
+            )
+        ]
+        return False, risks
+    return True, parsed.risk_flags
+
+
 def _apply_hunks(original_lines: list[str], hunks: list[Hunk]) -> list[str]:
     output: list[str] = []
     cursor = 0

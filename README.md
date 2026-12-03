@@ -11,9 +11,9 @@ controls.
 ## Current implementation status
 
 The repository includes Phase 2, Phase 3A-3D, and the Phase 3F verdict, Proof Card, and
-artifact-download slices. The workspace API and browser workbench support upload, mock
-pipeline runs, review actions, history, retries, Proof Cards, and allowlisted artifact
-downloads. Phase 3E isolated execution remains blocked. It currently contains:
+artifact-download slices. The backend supports a Nebius AI provider alongside the
+deterministic mock provider; the browser workbench remains mock-oriented. Phase 3E
+isolated execution remains blocked. It currently contains:
 
 - A responsive Next.js landing shell with an explicitly illustrative Proof Card preview.
 - A FastAPI health endpoint backed by SQLite readiness.
@@ -22,8 +22,14 @@ downloads. Phase 3E isolated execution remains blocked. It currently contains:
 - Python/Node manifest and package-manager detection with test-command suggestions;
   commands outside the safe allowlist are marked for confirmation and are never run.
 - Authenticated repair-run intake with a bounded, pattern-redacted context bundle.
-- A five-stage, typed, deterministic mock pipeline with persisted stage results. Mock
-  outputs explicitly produce no diagnosis or patch and cannot be approved.
+- A five-stage typed pipeline with a deterministic mock provider and an optional Nebius
+  provider. The Inspector and Test Strategist remain deterministic; ordinary Nebius
+  repairs use model calls only for diagnosis and planning. Reviewer calls are gated by
+  deterministic risk analysis.
+- A persistent per-request AI usage ledger with provider/model, token counts when
+  returned, latency, request status, workspace, run, stage, and attempt identifiers.
+- Configured limits of two provider retries per request and three repair attempts per
+  issue. Model output never grants patch approval or a `VERIFIED` verdict.
 - Unified-diff validation, risk classification, explicit review events, and patching only
   in an isolated working copy.
 - Deterministic verdict policy, canonical evidence hashes, and workspace-authorized,
@@ -36,10 +42,10 @@ downloads. Phase 3E isolated execution remains blocked. It currently contains:
   disabled; no uploaded code is executed yet.
 - API/runner tests and lint/type-check tooling.
 
-Real provider diagnosis, actionable patch generation, and isolated execution are not
-implemented yet. The API can generate a persisted Proof Card, but without an integrated
-isolated runner its verdict remains `NEEDS_REVIEW`. Do not treat the mock pipeline or
-sample preview as a live repair result.
+Nebius-backed diagnosis and patch proposals are available when configured. Isolated
+execution remains disabled. Without an integrated isolated runner and real execution
+evidence, the verdict remains `NEEDS_REVIEW`. Do not treat mock output or the sample
+preview as a live repair result.
 
 ## Architecture
 
@@ -148,9 +154,23 @@ Invoke-RestMethod `
   -Headers @{ Authorization = "Bearer $($workspace.access_token)" }
 ```
 
-The five stage outputs are persisted and labelled `deterministic_mock`. They are
-intentionally non-actionable (no diagnosis or patch); the reviewer adds a blocking risk
-flag, and mock mode cannot authorize approval or execution.
+With the default `AI_PROVIDER=mock`, stage outputs are labelled `deterministic_mock`.
+They are intentionally non-actionable (no diagnosis or patch); mock mode cannot authorize
+approval or execution. To enable Nebius, configure the backend environment only:
+
+```powershell
+$env:AI_PROVIDER = "nebius"
+$env:NEBIUS_API_KEY = "<your backend-only key>"
+$env:NEBIUS_MODEL = "<model ID returned by the provider catalog>"
+```
+
+`GET /api/ai/models` retrieves available IDs from Nebius; PatchPilot does not assume or
+hardcode a model ID. Never expose the API key to the frontend or commit it. The default
+base URL is `https://api.studio.nebius.ai/v1`; the provider requires HTTPS. `AI_MOCK_MODE=true`
+forces local mock mode. `AI_TIMEOUT_SECONDS`, `AI_MAX_RETRIES` (0-2),
+`AI_MAX_OUTPUT_TOKENS`, `AI_MAX_REPAIR_ATTEMPTS` (1-3), and `AI_ENABLE_REVIEW` set the
+corresponding limits. Successful and failed inference attempts are recorded in the
+backend database without storing prompts or source content.
 
 Retrieve the workspace-authorized Proof Card for a run:
 
@@ -210,8 +230,9 @@ Hooks UI and inspect the generated files.
 ## Configuration and security
 
 Copy `.env.example` to `.env` for local settings. Never commit `.env`, provider secrets,
-uploaded project archives, or test artifacts containing secrets. Mock mode is the
-intended deterministic demo provider; provider integration is not implemented yet.
+uploaded project archives, or test artifacts containing secrets. Mock mode remains the
+default for local development and tests; Nebius is opt-in and makes outbound provider
+requests when a repair is run.
 
 See [.kiro/specs/patchpilot/requirements.md](.kiro/specs/patchpilot/requirements.md),
 [.kiro/specs/patchpilot/design.md](.kiro/specs/patchpilot/design.md),

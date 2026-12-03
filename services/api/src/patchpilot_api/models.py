@@ -22,6 +22,14 @@ class Workspace(SQLModel, table=True):
 
 
 class RepairRun(SQLModel, table=True):
+    __table_args__ = (
+        UniqueConstraint(
+            "retry_of_run_id",
+            "attempt_number",
+            name="uq_repairrun_retry_attempt",
+        ),
+    )
+
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     workspace_id: UUID = Field(foreign_key="workspace.id", index=True)
     retry_of_run_id: UUID | None = Field(default=None, foreign_key="repairrun.id")
@@ -77,6 +85,25 @@ class PipelineStage(SQLModel, table=True):
     error_code: str | None = None
     started_at: datetime = Field(default_factory=utc_now)
     completed_at: datetime | None = None
+
+
+class AIUsageRecord(SQLModel, table=True):
+    __table_args__ = (
+        UniqueConstraint("run_id", "stage", "attempt", name="uq_aiusagerecord_run_stage_attempt"),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    workspace_id: UUID = Field(foreign_key="workspace.id", index=True)
+    run_id: UUID = Field(foreign_key="repairrun.id", index=True)
+    stage: str
+    provider: str
+    model: str | None = None
+    attempt: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    latency_ms: int
+    request_status: str
+    created_at: datetime = Field(default_factory=utc_now)
 
 
 class PatchProposal(SQLModel, table=True):

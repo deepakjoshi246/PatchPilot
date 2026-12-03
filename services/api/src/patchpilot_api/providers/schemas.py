@@ -5,15 +5,34 @@ from pydantic import BaseModel, Field, model_validator
 from patchpilot_api.context.service import ContextBundle
 from patchpilot_api.detection.service import SAFE_TEST_COMMANDS, ProjectInventory
 
+RequestStatus = Literal[
+    "succeeded",
+    "retryable_error",
+    "failed",
+    "timed_out",
+    "invalid_response",
+    "cancelled",
+]
+
 MOCK_DISCLAIMER = (
     "Deterministic mock output only; no AI diagnosis or code-specific repair was performed."
 )
 
 
+class ProviderRequestUsage(BaseModel):
+    attempt: int = Field(ge=1)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    latency_ms: int = Field(ge=0)
+    request_status: RequestStatus
+
+
 class MockOutput(BaseModel):
     provider: str = "deterministic_mock"
+    model: str | None = None
     is_mock: bool = True
     disclaimer: str | None = MOCK_DISCLAIMER
+    request_attempts: list[ProviderRequestUsage] = Field(default_factory=list, exclude=True)
 
 
 class EvidenceReference(BaseModel):
@@ -58,15 +77,16 @@ class PlannerOutput(MockOutput):
     test_plan: list[str]
 
 
-class ReviewerInput(BaseModel):
-    context: ContextBundle
-    plan: PlannerOutput
-
-
 class RiskFlag(BaseModel):
     category: str
     severity: Literal["low", "medium", "high", "blocking"]
     detail: str
+
+
+class ReviewerInput(BaseModel):
+    context: ContextBundle
+    plan: PlannerOutput
+    deterministic_risks: list[RiskFlag] = Field(default_factory=list)
 
 
 class ReviewerOutput(MockOutput):

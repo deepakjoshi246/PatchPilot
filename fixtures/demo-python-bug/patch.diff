@@ -1,0 +1,11 @@
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,4 @@
+ def normalize_name(name: str) -> str:
+ -    if not name:
+ -        raise ValueError("name is required")
+ -    return name.strip().title()
+ +    stripped = name.strip()
+ +    if not stripped:
+ +        return ""
+ +    return stripped.title()
