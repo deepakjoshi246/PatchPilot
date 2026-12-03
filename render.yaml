@@ -21,3 +21,13 @@ services:
         sync: false
       - key: RUNNER_URL
         value: http://127.0.0.1:8001
+  - type: web
+    name: patchpilot-web
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: ./apps/web
+    healthCheckPath: /
+    envVars:
+      - key: NEXT_PUBLIC_API_BASE_URL
+        value: https://patchpilot-api-7b3c.onrender.com
