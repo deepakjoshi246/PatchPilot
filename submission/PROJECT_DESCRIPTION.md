@@ -15,3 +15,11 @@ human approval, cryptographic evidence, and a browser-based developer interface.
 The central differentiator is Proof-Carrying Repair: every repair outcome is shown
 with its snapshot, patch, test evidence, policy version, report schema version,
 and SHA-256 evidence manifest.
+
+## Submission disclosure
+
+The repository had an existing implementation before this submission period.
+PatchPilot's submitted update focused on Nebius integration, security hardening,
+deployment configuration, release documentation, and the demo workflow. This
+submission does not claim Docker execution or live Nebius inference until those
+capabilities have been verified with real infrastructure and credentials.

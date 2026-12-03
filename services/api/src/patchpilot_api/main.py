@@ -1,8 +1,11 @@
+import io
 import logging
 import time
+import zipfile
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Request
@@ -99,6 +102,27 @@ def create_app(
                 detail={"code": error.error_code},
             ) from error
         return {"provider": app_settings.provider_mode, "models": models}
+
+    @app.get("/api/demo/fixture.zip")
+    async def download_demo_fixture() -> Response:
+        fixture_root = Path(__file__).resolve().parents[4] / "fixtures" / "demo-python-bug"
+        if not fixture_root.is_dir():
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "demo_fixture_not_found"},
+            )
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+            for path in sorted(fixture_root.rglob("*")):
+                if path.is_file() and path.name not in {"uv.lock"}:
+                    output.write(path, path.relative_to(fixture_root).as_posix())
+        archive.seek(0)
+        return Response(
+            content=archive.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": "attachment; filename=patchpilot-demo.zip"},
+        )
 
     app.include_router(workspaces_router, prefix="/api")
 

@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: patchpilot-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile.api
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        value: sqlite:////tmp/patchpilot.db
+      - key: WORKSPACE_ROOT
+        value: /tmp/patchpilot-workspaces
+      - key: AI_PROVIDER
+        value: mock
+      - key: AI_MOCK_MODE
+        value: "true"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: RUNNER_URL
+        value: http://127.0.0.1:8001

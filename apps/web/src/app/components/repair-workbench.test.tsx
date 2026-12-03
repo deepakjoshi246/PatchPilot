@@ -91,6 +91,9 @@ describe("RepairWorkbench", () => {
     fireEvent.submit(uploadForm);
 
     expect(await screen.findByText("SNAPSHOT LOCKED")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Download demo ZIP" }),
+    ).toBeInTheDocument();
     expect(screen.getByText("python")).toBeInTheDocument();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
     expect(

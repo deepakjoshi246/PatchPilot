@@ -477,6 +477,29 @@ export default function RepairWorkbench() {
     }
   }
 
+  async function downloadDemoFixture() {
+    setErrorMessage("");
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/demo/fixture.zip`, {
+        cache: "no-store",
+      });
+      if (!response.ok)
+        throw new Error(`Demo fixture unavailable (${response.status}).`);
+      const objectUrl = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = "patchpilot-demo.zip";
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "Demo fixture download failed.",
+      );
+    }
+  }
+
   return (
     <div className="workbench">
       <div className="workbench-heading">
@@ -484,7 +507,17 @@ export default function RepairWorkbench() {
           <p className="eyebrow">LIVE WORKSPACE FLOW</p>
           <h3>Bring a project and describe the failure.</h3>
         </div>
-        <span className="mock-badge">MOCK PROVIDER · NON-ACTIONABLE</span>
+        <div className="review-actions">
+          <button
+            className="secondary-button"
+            disabled={busy}
+            onClick={downloadDemoFixture}
+            type="button"
+          >
+            Download demo ZIP
+          </button>
+          <span className="mock-badge">MOCK PROVIDER · NON-ACTIONABLE</span>
+        </div>
       </div>
 
       {errorMessage && (

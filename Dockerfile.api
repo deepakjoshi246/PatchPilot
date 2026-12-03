@@ -7,6 +7,7 @@ COPY services/api/README.md ./
 RUN pip install --no-cache-dir uv==0.13.6 && uv sync --frozen --no-dev --no-install-project
 
 COPY services/api/src ./src
+COPY fixtures ./fixtures
 RUN uv sync --frozen --no-dev
 
 ENV PATH="/app/.venv/bin:$PATH"

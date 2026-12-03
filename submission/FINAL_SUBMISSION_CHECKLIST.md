@@ -17,9 +17,10 @@
 - [ ] Real Nebius credentials and catalog-selected model.
 - [ ] Docker-enabled runner deployment.
 - [ ] Public free-host deployment.
-- [ ] Public GitHub push/visibility verification.
+- [x] Public GitHub repository verified through the GitHub API.
 - [ ] Public YouTube demo upload.
 - [ ] Official hackathon form fields.
+- [ ] Public application URL.
 
 ## Explicit current limitation
 

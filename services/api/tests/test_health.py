@@ -1,3 +1,6 @@
+import io
+import zipfile
+
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect
 
@@ -59,6 +62,20 @@ def test_ai_mock_mode_overrides_configured_provider(monkeypatch) -> None:
     monkeypatch.setenv("AI_MOCK_MODE", "true")
 
     assert Settings(_env_file=None).provider_mode == "mock"
+
+
+def test_demo_fixture_download_is_a_valid_zip(tmp_path) -> None:
+    database_path = (tmp_path / "demo.db").as_posix()
+    app = create_app(Settings(database_url=f"sqlite:///{database_path}"))
+
+    with TestClient(app) as client:
+        response = client.get("/api/demo/fixture.zip")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        names = set(archive.namelist())
+    assert {"app.py", "test_app.py", "patch.diff", "repair.py"} <= names
 
 
 def test_mutating_api_requests_are_rate_limited(tmp_path) -> None:
