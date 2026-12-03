@@ -106,15 +106,13 @@ def create_app(
     @app.get("/api/demo/fixture.zip")
     async def download_demo_fixture() -> Response:
         source_path = Path(__file__).resolve()
-        fixture_candidates = [
-            source_path.parents[4] / "fixtures" / "demo-python-bug",
-            source_path.parents[2] / "fixtures" / "demo-python-bug",
-            Path.cwd() / "fixtures" / "demo-python-bug",
-        ]
-        fixture_root = next(
-            (candidate for candidate in fixture_candidates if candidate.is_dir()),
-            None,
-        )
+        search_roots = [source_path, *source_path.parents, Path.cwd(), *Path.cwd().parents]
+        fixture_root = None
+        for root in search_roots:
+            candidate = root / "fixtures" / "demo-python-bug"
+            if candidate.is_dir():
+                fixture_root = candidate
+                break
         if fixture_root is None:
             raise HTTPException(
                 status_code=404,
