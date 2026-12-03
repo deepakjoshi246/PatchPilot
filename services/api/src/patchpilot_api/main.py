@@ -105,8 +105,17 @@ def create_app(
 
     @app.get("/api/demo/fixture.zip")
     async def download_demo_fixture() -> Response:
-        fixture_root = Path(__file__).resolve().parents[4] / "fixtures" / "demo-python-bug"
-        if not fixture_root.is_dir():
+        source_path = Path(__file__).resolve()
+        fixture_candidates = [
+            source_path.parents[4] / "fixtures" / "demo-python-bug",
+            source_path.parents[2] / "fixtures" / "demo-python-bug",
+            Path.cwd() / "fixtures" / "demo-python-bug",
+        ]
+        fixture_root = next(
+            (candidate for candidate in fixture_candidates if candidate.is_dir()),
+            None,
+        )
+        if fixture_root is None:
             raise HTTPException(
                 status_code=404,
                 detail={"code": "demo_fixture_not_found"},
