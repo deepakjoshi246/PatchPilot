@@ -25,7 +25,7 @@ services:
     name: patchpilot-web
     runtime: docker
     plan: free
-    dockerfilePath: ./Dockerfile
+    dockerfilePath: ./apps/web/Dockerfile
     dockerContext: ./apps/web
     healthCheckPath: /
     envVars:
