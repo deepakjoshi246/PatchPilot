@@ -23,10 +23,10 @@ services:
         value: http://127.0.0.1:8001
   - type: web
     name: patchpilot-web
-    runtime: docker
+    runtime: node
     plan: free
-    dockerfilePath: ./apps/web/Dockerfile
-    dockerContext: ./apps/web
+    buildCommand: cd apps/web && npm ci && npm run build
+    startCommand: cd apps/web && npm run start -- --hostname 0.0.0.0
     healthCheckPath: /
     envVars:
       - key: NEXT_PUBLIC_API_BASE_URL
