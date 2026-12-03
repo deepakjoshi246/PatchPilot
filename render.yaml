@@ -2,6 +2,7 @@ services:
   - type: web
     name: patchpilot-api
     runtime: docker
+    plan: free
     dockerfilePath: ./Dockerfile.api
     dockerContext: .
     healthCheckPath: /api/health
